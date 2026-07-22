@@ -16,6 +16,9 @@ export default function ProctoringSetup({ onComplete, onClose }: { onComplete: (
   const videoRef = useRef<HTMLVideoElement>(null);
   const [faceStatus, setFaceStatus] = useState<string>('');
   const [isVerifying, setIsVerifying] = useState(false);
+  const [scanStatus, setScanStatus] = useState('Models Loading...');
+  const [isScanning, setIsScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState(0);
 
   useEffect(() => {
     sessionStorage.setItem('proctoring_step', step.toString());
@@ -57,6 +60,25 @@ export default function ProctoringSetup({ onComplete, onClose }: { onComplete: (
   useEffect(() => {
     if ((step === 3 || step === 4) && stream && videoRef.current && !videoRef.current.srcObject) {
       videoRef.current.srcObject = stream;
+    }
+    
+    // Load models automatically when reaching step 3
+    if (step === 3 && !faceapi.nets.tinyFaceDetector.isLoaded) {
+      const loadModels = async () => {
+        try {
+          const MODEL_URL = 'https://cdn.jsdelivr.net/gh/justadudewhohacks/face-api.js@master/weights';
+          await Promise.all([
+            faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+            faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+            faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
+          ]);
+          setScanStatus('Ready to scan');
+        } catch (err) {
+          console.error(err);
+          setScanStatus('Failed to load AI models.');
+        }
+      };
+      loadModels();
     }
   }, [step, stream]);
 
@@ -109,24 +131,49 @@ export default function ProctoringSetup({ onComplete, onClose }: { onComplete: (
     }
   };
 
-  const proceedToFaceVerification = () => {
-    setStep(4);
-    setFaceStatus('Loading AI Models...');
-    const loadModels = async () => {
-      try {
-        const MODEL_URL = 'https://cdn.jsdelivr.net/gh/justadudewhohacks/face-api.js@master/weights';
-        await Promise.all([
-          faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
-          faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
-          faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
-        ]);
-        setFaceStatus('Models Loaded. Please look straight at the camera.');
-      } catch (err) {
-        console.error(err);
-        setFaceStatus('Failed to load AI models. Check connection.');
+  const start360Scan = async () => {
+    if (!videoRef.current) return;
+    setIsScanning(true);
+    setScanProgress(0);
+    setScanStatus('Scanning environment... Slowly rotate your camera 360°');
+    
+    let multipleFacesDetected = false;
+    
+    // Scan every 500ms for 10 seconds (20 iterations)
+    for (let i = 0; i <= 20; i++) {
+      setScanProgress(i * 5); // 0 to 100%
+      
+      const detections = await faceapi.detectAllFaces(videoRef.current, new faceapi.TinyFaceDetectorOptions());
+      
+      if (detections.length > 1) {
+        multipleFacesDetected = true;
+        break;
       }
-    };
-    loadModels();
+      
+      await new Promise(r => setTimeout(r, 500));
+    }
+    
+    if (multipleFacesDetected) {
+      setScanStatus('SECURITY ALERT: Multiple faces detected! Please clear the room of other individuals.');
+      setIsScanning(false);
+      setScanProgress(0);
+      const email = localStorage.getItem('auth_email') || '';
+      const name = email ? email.split('@')[0] : '';
+      fetch(`${BACKEND_URL}/api/cheat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: name,
+          message: `Multiple Faces Detected during 360° Environment Scan!`
+        })
+      }).catch(err => console.error(err));
+    } else {
+      setScanStatus('Scan Complete! Environment is secure.');
+      setIsScanning(false);
+      setScanProgress(100);
+      setFaceStatus('Ready for Face ID Verification');
+      setTimeout(() => setStep(4), 1500);
+    }
   };
 
   const verifyIdentity = async () => {
@@ -150,15 +197,31 @@ export default function ProctoringSetup({ onComplete, onClose }: { onComplete: (
 
       const referenceDescriptor = new Float32Array(student.referenceDescriptor);
 
-      const detection = await faceapi.detectSingleFace(videoRef.current, new faceapi.TinyFaceDetectorOptions())
+      const detections = await faceapi.detectAllFaces(videoRef.current, new faceapi.TinyFaceDetectorOptions())
         .withFaceLandmarks()
-        .withFaceDescriptor();
+        .withFaceDescriptors();
 
-      if (!detection) {
+      if (detections.length === 0) {
         setFaceStatus('No face detected. Please ensure good lighting and look straight.');
         setIsVerifying(false);
         return;
       }
+
+      if (detections.length > 1) {
+         setFaceStatus('SECURITY WARNING: Multiple faces detected! Only one person is allowed in the frame.');
+         setIsVerifying(false);
+         fetch(`${BACKEND_URL}/api/cheat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: name,
+            message: `Multiple Faces Detected during Face ID verification! Potential impersonation.`
+          })
+         }).catch(console.error);
+         return;
+      }
+
+      const detection = detections[0];
 
       // Calculate Euclidean distance
       const distance = faceapi.euclideanDistance(detection.descriptor, referenceDescriptor);
@@ -263,14 +326,30 @@ export default function ProctoringSetup({ onComplete, onClose }: { onComplete: (
 
           {step === 3 && (
             <div className="text-center animate-fade-in">
-              <video ref={videoRef} autoPlay muted playsInline className="w-full h-56 bg-slate-950 rounded-lg mb-4 object-cover border border-emerald-200 dark:border-emerald-800 shadow-sm transform scale-x-[-1]"></video>
+              <div className="relative w-full h-56 mb-4 rounded-lg overflow-hidden border border-emerald-200 dark:border-emerald-800 shadow-sm">
+                <video ref={videoRef} autoPlay muted playsInline className="w-full h-full bg-slate-950 object-cover transform scale-x-[-1]"></video>
+                {isScanning && (
+                  <div className="absolute inset-0 bg-emerald-900/40 flex flex-col items-center justify-center backdrop-blur-[2px]">
+                    <div className="w-48 h-2 bg-emerald-900/50 rounded-full overflow-hidden mb-3">
+                      <div className="h-full bg-emerald-400 transition-all duration-300" style={{ width: `${scanProgress}%` }}></div>
+                    </div>
+                    <p className="text-white font-semibold text-sm drop-shadow-md">Scanning Environment ({scanProgress}%)...</p>
+                  </div>
+                )}
+              </div>
               <h3 className="text-lg font-semibold text-slate-900 dark:text-white mb-2">360° Environment Scan</h3>
-              <p className="text-slate-600 dark:text-slate-400 text-sm mb-6">Please pick up your laptop or webcam and slowly rotate 360 degrees to verify your room environment is clear.</p>
+              <p className={`text-sm mb-6 font-medium ${scanStatus.includes('ALERT') ? 'text-red-600 dark:text-red-400' : 'text-slate-600 dark:text-slate-400'}`}>
+                {scanStatus}
+              </p>
               <div className="flex gap-4 justify-center max-w-md mx-auto">
-                <button type="button" onClick={() => setStep(2)} className="flex-1 py-2.5 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 rounded-lg font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">Back</button>
-                <button type="button" onClick={proceedToFaceVerification} className="flex-2 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-semibold transition-colors shadow-sm flex justify-center items-center px-6">
-                  <CheckCircle size={18} className="mr-2" />
-                  Scan Complete - Next
+                <button type="button" onClick={() => setStep(2)} disabled={isScanning} className="flex-1 py-2.5 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 rounded-lg font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-50">Back</button>
+                <button type="button" onClick={start360Scan} disabled={isScanning || scanStatus.includes('Loading')} className="flex-2 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg font-semibold transition-colors shadow-sm flex justify-center items-center px-6">
+                  {isScanning ? <span className="animate-pulse">Scanning...</span> : (
+                    <>
+                      <CheckCircle size={18} className="mr-2" />
+                      Start 360° Scan
+                    </>
+                  )}
                 </button>
               </div>
             </div>

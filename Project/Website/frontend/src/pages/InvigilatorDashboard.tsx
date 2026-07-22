@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { Users, CheckCircle, AlertCircle, Search, UserCheck, Plus, Trash2, Clock, Camera } from 'lucide-react';
 import { io } from 'socket.io-client';
 import CameraCaptureModal from '../components/CameraCaptureModal';
+import ExamQuestionOCR from '../components/ExamQuestionOCR';
 
 interface Student {
   id: number;
@@ -323,6 +324,8 @@ export default function InvigilatorDashboard() {
           </div>
         </div>
       </div>
+
+      <ExamQuestionOCR />
 
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm rounded-xl overflow-hidden">
         <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex justify-between items-center flex-wrap gap-4 bg-slate-50/50 dark:bg-slate-900/50">

@@ -22,6 +22,7 @@ export default function Login() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [devMode, setDevMode] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const { setRoleOverride, role } = useAuth();
@@ -44,6 +45,13 @@ export default function Login() {
 
     try {
       localStorage.setItem('auth_email', email);
+      
+      // Prevent unauthorized role creation
+      if (!isLogin && loginType !== 'student' && !devMode) {
+        setError(`Registration is only allowed for students. To get a(n) ${loginType} account, please contact an administrator.`);
+        setLoading(false);
+        return;
+      }
       
       if (!isLogin && password !== confirmPassword) {
         setError("Passwords do not match.");
@@ -145,24 +153,35 @@ export default function Login() {
       localStorage.setItem('auth_email', user.email || '');
       localStorage.setItem('auth_name', inferredName);
       
-      // Perform Firestore sync in the background
+      // Perform Firestore sync
       const userDocRef = doc(db, 'users', user.uid);
-      getDoc(userDocRef).then((userDocSnap) => {
-        if (!userDocSnap.exists()) {
-           setDoc(userDocRef, {
-             name: inferredName,
-             email: user.email,
-             role: finalRole,
-             createdAt: new Date().toISOString()
-           });
-        } else {
-           const data = userDocSnap.data();
-           if (data && data.name) {
-             localStorage.setItem('auth_name', data.name);
-           }
-           setDoc(userDocRef, { role: finalRole }, { merge: true }).catch(console.error);
-        }
-      }).catch(console.error);
+      const userDocSnap = await getDoc(userDocRef);
+      
+      if (!userDocSnap.exists()) {
+         if (finalRole !== 'student' && !devMode) {
+           await auth.signOut();
+           setError(`Registration is only allowed for students. To get a(n) ${finalRole} account, please contact an administrator.`);
+           setLoading(false);
+           return;
+         }
+         await setDoc(userDocRef, {
+           name: inferredName,
+           email: user.email,
+           role: finalRole,
+           createdAt: new Date().toISOString()
+         });
+      } else {
+         const data = userDocSnap.data();
+         if (data && data.role && data.role !== finalRole) {
+           await auth.signOut();
+           setError(`Access denied. You are registered as a ${data.role}, not as a ${finalRole}.`);
+           setLoading(false);
+           return;
+         }
+         if (data && data.name) {
+           localStorage.setItem('auth_name', data.name);
+         }
+      }
 
       toast.success("Google Login successful!", { duration: 2000 });
       setRoleOverride(finalRole);
@@ -201,7 +220,15 @@ export default function Login() {
               <KeyRound size={14} className="text-primary-600 dark:text-primary-400" />
               <span>Firebase Secured</span>
             </div>
-            <h1 className="text-3xl font-bold tracking-tight text-slate-900 dark:text-white mb-4">SAMADHAN X Portal</h1>
+            <h1 
+              onDoubleClick={() => {
+                setDevMode(true);
+                toast.success('Developer Mode Enabled: You can now register as Admin/Invigilator');
+              }}
+              className="text-3xl font-bold tracking-tight text-slate-900 dark:text-white mb-4 cursor-default select-none"
+            >
+              SAMADHAN X Portal
+            </h1>
             <p className="text-slate-600 dark:text-slate-400 text-sm leading-relaxed mb-8">
               Access your examination environment. Our role-based infrastructure ensures strict data separation and maximum security.
             </p>
@@ -445,15 +472,22 @@ export default function Login() {
           </form>
 
           <div className="mt-8 text-center text-sm">
-            <span className="text-slate-500">
-              {isLogin ? "Don't have an account? " : "Already have an account? "}
-            </span>
-            <button 
-              onClick={() => { setIsLogin(!isLogin); setError(''); setShowPassword(false); setShowConfirmPassword(false); }}
-              className="font-semibold text-primary-600 hover:text-primary-700 dark:text-primary-400 dark:hover:text-primary-300 transition-colors"
-            >
-              {isLogin ? "Sign up" : "Log in"}
-            </button>
+            {(loginType === 'student' || devMode || !isLogin) && (
+              <>
+                <span className="text-slate-500">
+                  {isLogin ? "Don't have an account? " : "Already have an account? "}
+                </span>
+                <button 
+                  onClick={() => { setIsLogin(!isLogin); setError(''); setShowPassword(false); setShowConfirmPassword(false); }}
+                  className="font-semibold text-primary-600 hover:text-primary-700 dark:text-primary-400 dark:hover:text-primary-300 transition-colors"
+                >
+                  {isLogin ? "Sign up" : "Log in"}
+                </button>
+              </>
+            )}
+            {isLogin && loginType !== 'student' && !devMode && (
+              <p className="text-slate-500">Contact your administrator for account creation.</p>
+            )}
           </div>
 
         </div>

@@ -22,6 +22,13 @@ let students = [];
 let activeCenterId = 1;
 let nextId = 1;
 
+let examState = {
+  isStarted: false,
+  startTime: null,
+  durationMs: 3 * 60 * 60 * 1000, // 3 hours
+  paperText: null
+};
+
 // In-memory OTP store (email -> { otp, expires })
 const otps = new Map();
 
@@ -37,6 +44,26 @@ const transporter = nodemailer.createTransport({
 });
 
 // REST API Endpoints
+
+app.get('/api/exam-state', (req, res) => {
+  res.json(examState);
+});
+
+app.post('/api/broadcast-exam', (req, res) => {
+  const { paperText } = req.body;
+  if (!paperText) {
+    return res.status(400).json({ error: 'paperText is required' });
+  }
+
+  examState.isStarted = true;
+  examState.startTime = Date.now();
+  examState.paperText = paperText;
+
+  io.emit('exam_broadcasted', examState);
+  console.log('Exam broadcasted and started.');
+
+  res.json({ success: true, examState });
+});
 
 // Generate and send OTP
 app.post('/api/send-otp', async (req, res) => {
