@@ -22,10 +22,9 @@ export default function Login() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
-  const [devMode, setDevMode] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const { setRoleOverride, role } = useAuth();
+  const { role, syncBackendSession } = useAuth();
   const navigate = useNavigate();
 
   React.useEffect(() => {
@@ -46,8 +45,8 @@ export default function Login() {
     try {
       localStorage.setItem('auth_email', email);
       
-      // Prevent unauthorized role creation
-      if (!isLogin && loginType !== 'student' && !devMode) {
+      // Prevent unauthorized non-student self-registration
+      if (!isLogin && loginType !== 'student') {
         setError(`Registration is only allowed for students. To get a(n) ${loginType} account, please contact an administrator.`);
         setLoading(false);
         return;
@@ -68,47 +67,53 @@ export default function Login() {
         }
       }
       
-      const finalRole = loginType;
+      let finalRole = loginType;
 
       if (isLogin) {
         const userCredential = await signInWithEmailAndPassword(auth, email, password);
         const user = userCredential.user;
 
         const userDocRef = doc(db, 'users', user.uid);
-        getDoc(userDocRef).then((userDocSnap) => {
-          if (!userDocSnap.exists()) {
-             const inferredName = email.split('@')[0];
-             setDoc(userDocRef, {
-               name: inferredName,
-               email: user.email,
-               role: finalRole,
-               createdAt: new Date().toISOString()
-             });
-             localStorage.setItem('auth_name', inferredName);
-          } else {
-             const data = userDocSnap.data();
-             if (data && data.name) {
-               localStorage.setItem('auth_name', data.name);
-             }
-             setDoc(userDocRef, { role: finalRole }, { merge: true }).catch(console.error);
+        const userDocSnap = await getDoc(userDocRef);
+        if (!userDocSnap.exists()) {
+          const inferredName = email.split('@')[0];
+          await setDoc(userDocRef, {
+            name: inferredName,
+            email: user.email,
+            role: loginType,
+            createdAt: new Date().toISOString()
+          });
+        } else {
+          const data = userDocSnap.data();
+          // Never overwrite stored role on login
+          if (data && data.role) {
+            finalRole = data.role as typeof loginType;
           }
-        }).catch(console.error);
+        }
+        
+        // Sync with backend to get verified JWT
+        const backendRole = await syncBackendSession(user.email || email, name, finalRole);
+        if (backendRole) finalRole = backendRole;
+
         toast.success("Login successful!", { duration: 2000 });
       } else {
         const userCredential = await createUserWithEmailAndPassword(auth, email, password);
         const user = userCredential.user;
         
-        setDoc(doc(db, 'users', user.uid), {
+        // Always assign 'student' on self-service registration
+        finalRole = 'student';
+        await setDoc(doc(db, 'users', user.uid), {
           name: name,
           email: user.email,
-          role: finalRole,
+          role: 'student',
           createdAt: new Date().toISOString()
-        }).catch(console.error);
-        localStorage.setItem('auth_name', name);
+        });
+        
+        const backendRole = await syncBackendSession(user.email || email, name, 'student');
+        if (backendRole) finalRole = backendRole;
         toast.success("Signup successful!", { duration: 2000 });
       }
       
-      setRoleOverride(finalRole);
       if (finalRole === 'student') {
         navigate('/student');
       } else if (finalRole === 'admin') {
@@ -146,19 +151,16 @@ export default function Login() {
       
       const userCredential = await signInWithPopup(auth, provider);
       const user = userCredential.user;
-      const finalRole = loginType;
+      let finalRole = loginType;
       
-      // Set localStorage states instantly to prevent redirection delay
       const inferredName = user.displayName || user.email?.split('@')[0] || 'Google User';
-      localStorage.setItem('auth_email', user.email || '');
-      localStorage.setItem('auth_name', inferredName);
       
       // Perform Firestore sync
       const userDocRef = doc(db, 'users', user.uid);
       const userDocSnap = await getDoc(userDocRef);
       
       if (!userDocSnap.exists()) {
-         if (finalRole !== 'student' && !devMode) {
+         if (finalRole !== 'student') {
            await auth.signOut();
            setError(`Registration is only allowed for students. To get a(n) ${finalRole} account, please contact an administrator.`);
            setLoading(false);
@@ -167,24 +169,21 @@ export default function Login() {
          await setDoc(userDocRef, {
            name: inferredName,
            email: user.email,
-           role: finalRole,
+           role: 'student',
            createdAt: new Date().toISOString()
          });
       } else {
          const data = userDocSnap.data();
-         if (data && data.role && data.role !== finalRole) {
-           await auth.signOut();
-           setError(`Access denied. You are registered as a ${data.role}, not as a ${finalRole}.`);
-           setLoading(false);
-           return;
-         }
-         if (data && data.name) {
-           localStorage.setItem('auth_name', data.name);
+         if (data && data.role) {
+           finalRole = data.role as typeof loginType;
          }
       }
 
+      // Sync with backend to get verified JWT
+      const backendRole = await syncBackendSession(user.email || '', inferredName, finalRole);
+      if (backendRole) finalRole = backendRole;
+
       toast.success("Google Login successful!", { duration: 2000 });
-      setRoleOverride(finalRole);
       
       if (finalRole === 'student') {
         navigate('/student');
@@ -220,13 +219,7 @@ export default function Login() {
               <KeyRound size={14} className="text-primary-600 dark:text-primary-400" />
               <span>Firebase Secured</span>
             </div>
-            <h1 
-              onDoubleClick={() => {
-                setDevMode(true);
-                toast.success('Developer Mode Enabled: You can now register as Admin/Invigilator');
-              }}
-              className="text-3xl font-bold tracking-tight text-slate-900 dark:text-white mb-4 cursor-default select-none"
-            >
+            <h1 className="text-3xl font-bold tracking-tight text-slate-900 dark:text-white mb-4 cursor-default select-none">
               SAMADHAN X Portal
             </h1>
             <p className="text-slate-600 dark:text-slate-400 text-sm leading-relaxed mb-8">
@@ -472,7 +465,7 @@ export default function Login() {
           </form>
 
           <div className="mt-8 text-center text-sm">
-            {(loginType === 'student' || devMode || !isLogin) && (
+            {(loginType === 'student' || !isLogin) && (
               <>
                 <span className="text-slate-500">
                   {isLogin ? "Don't have an account? " : "Already have an account? "}
@@ -485,7 +478,7 @@ export default function Login() {
                 </button>
               </>
             )}
-            {isLogin && loginType !== 'student' && !devMode && (
+            {isLogin && loginType !== 'student' && (
               <p className="text-slate-500">Contact your administrator for account creation.</p>
             )}
           </div>

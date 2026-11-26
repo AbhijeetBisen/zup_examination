@@ -2,6 +2,7 @@ import React, { useState, useRef } from 'react';
 import Tesseract from 'tesseract.js';
 import { jsPDF } from 'jspdf';
 import { FileText, Image as ImageIcon, Loader2, Download, Radio } from 'lucide-react';
+import { apiRequest } from '../services/apiService';
 
 export default function ExamQuestionOCR() {
   const [image, setImage] = useState<string | null>(null);
@@ -10,7 +11,6 @@ export default function ExamQuestionOCR() {
   const [broadcasting, setBroadcasting] = useState(false);
   const [progress, setProgress] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || (window.location.hostname === 'localhost' ? 'http://127.0.0.1:5000' : `${window.location.protocol}//${window.location.hostname}:5000`);
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -62,16 +62,14 @@ export default function ExamQuestionOCR() {
     if (!text) return;
     setBroadcasting(true);
     try {
-      const res = await fetch(`${BACKEND_URL}/api/broadcast-exam`, {
+      await apiRequest('/api/broadcast-exam', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ paperText: text })
       });
-      if (!res.ok) throw new Error('Failed to broadcast');
       alert('Exam successfully broadcasted to all students! Timer (3 Hours) has started.');
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      alert('Broadcast failed');
+      alert(err.message || 'Broadcast failed');
     } finally {
       setBroadcasting(false);
     }

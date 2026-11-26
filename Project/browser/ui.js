@@ -1,5 +1,3 @@
-const { ipcRenderer } = require('electron');
-
 const webview = document.getElementById('webview');
 const urlbar = document.getElementById('urlbar');
 const backBtn = document.getElementById('back-btn');
@@ -18,18 +16,12 @@ permBtn.addEventListener('click', async () => {
     stream.getTracks().forEach(track => track.stop());
     webview.reload();
   } catch (err) {
-    alert("Failed to get permissions: " + err.message + ". Please check your Windows/OS Privacy settings to ensure Desktop Apps can access the camera and microphone.");
+    alert("Failed to get permissions: " + err.message + ". Please check your OS Privacy settings to ensure Desktop Apps can access the camera and microphone.");
   }
 });
 
-// Inject the preload script dynamically so the webview can communicate with main process
-// The preload script must be injected before webview starts running scripts
-const path = require('path');
-const preloadPath = path.join(__dirname, 'preload.js');
-let preloadUrl = 'file:///' + preloadPath.replace(/\\/g, '/');
-// Handle edge case where drive letter doesn't have a leading slash (like file:///C:/...)
-if (preloadUrl.startsWith('file:////')) preloadUrl = preloadUrl.replace('file:////', 'file:///');
-webview.setAttribute('preload', preloadUrl);
+// Set preload script for webview
+webview.setAttribute('preload', './preload.js');
 
 // Navigation controls
 backBtn.addEventListener('click', () => { if (webview.canGoBack()) webview.goBack(); });
@@ -41,7 +33,12 @@ goBtn.addEventListener('click', () => {
   if (!url.startsWith('http://') && !url.startsWith('https://')) {
     url = 'http://' + url;
   }
-  webview.loadURL(url);
+  // Prevent navigating outside localhost during development
+  if (url.startsWith('http://localhost') || url.startsWith('http://127.0.0.1')) {
+    webview.loadURL(url);
+  } else {
+    alert("Navigation restricted: Only examination platform origins are permitted.");
+  }
 });
 
 urlbar.addEventListener('keydown', (e) => {
@@ -50,7 +47,6 @@ urlbar.addEventListener('keydown', (e) => {
   }
 });
 
-// Update URL bar when webview navigates
 webview.addEventListener('did-navigate', (e) => {
   urlbar.value = e.url;
 });
@@ -58,47 +54,41 @@ webview.addEventListener('did-navigate-in-page', (e) => {
   urlbar.value = e.url;
 });
 
-// Listen to messages from main process (e.g. cheating triggered by blur, etc)
-ipcRenderer.on('trigger-cheat', (event, reason) => {
-  // Pass the request down to the webview to fetch student info
-  webview.send('request-student-info', reason);
-});
+// Listen to cheat trigger from main process via preload-ui bridge
+if (window.shellAPI) {
+  window.shellAPI.onTriggerCheat((reason) => {
+    webview.send('request-student-info', reason);
+  });
 
-// Listen to exam state changes from main process
-ipcRenderer.on('exam-started', () => {
-  // Hide standard toolbar controls during exam to prevent cheating
-  urlbar.disabled = true;
-  goBtn.style.display = 'none';
-  permBtn.style.display = 'none';
-  backBtn.disabled = true;
-  forwardBtn.disabled = true;
-  reloadBtn.disabled = true;
-  
-  // Show exit button
-  exitBtn.style.display = 'block';
-  
-  // Optionally hide toolbar completely or just change color
-  toolbar.style.backgroundColor = '#f8d7da'; // light red to indicate lockdown
-});
+  window.shellAPI.onExamStarted(() => {
+    urlbar.disabled = true;
+    goBtn.style.display = 'none';
+    permBtn.style.display = 'none';
+    backBtn.disabled = true;
+    forwardBtn.disabled = true;
+    reloadBtn.disabled = true;
+    exitBtn.style.display = 'block';
+    toolbar.style.backgroundColor = '#f8d7da'; // Alert red to indicate lockdown
+  });
 
-ipcRenderer.on('exam-ended', () => {
-  // Restore normal browsing mode
-  urlbar.disabled = false;
-  goBtn.style.display = 'block';
-  permBtn.style.display = 'block';
-  backBtn.disabled = false;
-  forwardBtn.disabled = false;
-  reloadBtn.disabled = false;
-  
-  exitBtn.style.display = 'none';
-  toolbar.style.backgroundColor = '#e3e5e8';
-});
+  window.shellAPI.onExamEnded(() => {
+    urlbar.disabled = false;
+    goBtn.style.display = 'block';
+    permBtn.style.display = 'block';
+    backBtn.disabled = false;
+    forwardBtn.disabled = false;
+    reloadBtn.disabled = false;
+    exitBtn.style.display = 'none';
+    toolbar.style.backgroundColor = '#e3e5e8';
+  });
+}
 
 // Handle Exit Button
 exitBtn.addEventListener('click', () => {
   if (confirm("Are you sure you want to exit the secure examination mode? This will end the proctoring session.")) {
-    ipcRenderer.send('end-exam');
-    // Reload the React app to reset state back to dashboard
+    if (window.shellAPI) {
+      window.shellAPI.sendEndExam();
+    }
     webview.executeJavaScript(`window.location.reload();`);
   }
 });

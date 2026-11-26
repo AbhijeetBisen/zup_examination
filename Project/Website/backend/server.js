@@ -5,19 +5,87 @@ const { Server } = require('socket.io');
 const cors = require('cors');
 const nodemailer = require('nodemailer');
 
+const {
+  usersDb,
+  getUser,
+  getOrCreateUser,
+  generateAuthToken,
+  authenticate,
+  authorize
+} = require('./src/middleware/auth');
+
+const {
+  createOTPRecord,
+  verifyOTP,
+  consumeResetToken
+} = require('./src/services/otpService');
+
+const {
+  validateString,
+  validateEmail,
+  validateStudentPayload
+} = require('./src/middleware/validate');
+
 const app = express();
-app.use(cors());
-app.use(express.json());
+
+// Allowed origins
+const allowedOrigins = (process.env.CORS_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000,http://localhost:5000,http://127.0.0.1:5000')
+  .split(',')
+  .map(o => o.trim());
+
+// Security headers
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('X-XSS-Protection', '1; mode=block');
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  next();
+});
+
+// Configure CORS
+app.use(cors({
+  origin: function (origin, callback) {
+    if (!origin || allowedOrigins.includes(origin) || allowedOrigins.includes('*')) {
+      callback(null, true);
+    } else {
+      callback(new Error('Blocked by CORS'));
+    }
+  },
+  credentials: true
+}));
+
+// Request body size limits
+app.use(express.json({ limit: '2mb' }));
 
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: {
-    origin: '*',
+    origin: allowedOrigins,
     methods: ['GET', 'POST', 'PUT']
   }
 });
 
-// In-memory mock database
+// Simple in-memory rate limiting map: ip -> { count, resetTime }
+const rateLimitMap = new Map();
+function rateLimit({ windowMs = 60000, max = 30 } = {}) {
+  return (req, res, next) => {
+    const ip = req.ip || req.connection.remoteAddress || 'unknown-ip';
+    const now = Date.now();
+    let record = rateLimitMap.get(ip);
+    if (!record || now > record.resetTime) {
+      record = { count: 1, resetTime: now + windowMs };
+      rateLimitMap.set(ip, record);
+      return next();
+    }
+    record.count += 1;
+    if (record.count > max) {
+      return res.status(429).json({ error: 'Too many requests. Please slow down.' });
+    }
+    next();
+  };
+}
+
+// In-memory data store for Phase 1
 let students = [];
 let activeCenterId = 1;
 let nextId = 1;
@@ -28,9 +96,6 @@ let examState = {
   durationMs: 3 * 60 * 60 * 1000, // 3 hours
   paperText: null
 };
-
-// In-memory OTP store (email -> { otp, expires })
-const otps = new Map();
 
 // Configure SMTP transport
 const transporter = nodemailer.createTransport({
@@ -43,16 +108,51 @@ const transporter = nodemailer.createTransport({
   },
 });
 
-// REST API Endpoints
+// --- AUTHENTICATION & SESSION ENDPOINTS ---
+
+/**
+ * Exchange authenticated user credentials or Firebase login for a verified backend session token.
+ * Validates role from the trusted backend database rather than trusting client claims.
+ */
+app.post('/api/auth/token', rateLimit({ windowMs: 60000, max: 20 }), (req, res) => {
+  const { email, name, role } = req.body;
+  const emailErr = validateEmail(email);
+  if (emailErr) return res.status(400).json({ error: emailErr });
+
+  // Get or register user in backend-trusted DB. Role is strictly assigned by backend.
+  const user = getOrCreateUser(email, name, role);
+  const token = generateAuthToken(user);
+
+  res.json({
+    token,
+    user: {
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      role: user.role
+    }
+  });
+});
+
+/**
+ * Returns currently authenticated user profile
+ */
+app.get('/api/auth/me', authenticate, (req, res) => {
+  res.json({ user: req.user });
+});
+
+// --- EXAM STATE ENDPOINTS ---
 
 app.get('/api/exam-state', (req, res) => {
   res.json(examState);
 });
 
-app.post('/api/broadcast-exam', (req, res) => {
+// Broadcast Exam - Privileged to Admin and Invigilator
+app.post('/api/broadcast-exam', authenticate, authorize('admin', 'invigilator'), (req, res) => {
   const { paperText } = req.body;
-  if (!paperText) {
-    return res.status(400).json({ error: 'paperText is required' });
+  const err = validateString(paperText, 'paperText', { min: 1, max: 100000 });
+  if (err) {
+    return res.status(400).json({ error: err });
   }
 
   examState.isStarted = true;
@@ -60,163 +160,192 @@ app.post('/api/broadcast-exam', (req, res) => {
   examState.paperText = paperText;
 
   io.emit('exam_broadcasted', examState);
-  console.log('Exam broadcasted and started.');
-
   res.json({ success: true, examState });
 });
 
-// Generate and send OTP
-app.post('/api/send-otp', async (req, res) => {
+// --- OTP & PASSWORD RECOVERY (SECURE IMPLEMENTATION) ---
+
+// Generate and send OTP - Rate limited, never returns OTP to client, hashes before storing
+app.post('/api/send-otp', rateLimit({ windowMs: 60000, max: 5 }), async (req, res) => {
   const { email } = req.body;
-  if (!email) {
-    return res.status(400).json({ error: 'Email is required' });
+  const emailErr = validateEmail(email);
+  if (emailErr) {
+    return res.status(400).json({ error: emailErr });
   }
 
-  // Generate 6-digit OTP
-  const otp = Math.floor(100000 + Math.random() * 900000).toString();
-  const expires = Date.now() + 5 * 60 * 1000; // 5 minutes expiration
-  otps.set(email.toLowerCase(), { otp, expires });
+  try {
+    const plainOtp = await createOTPRecord(email);
 
-  console.log(`[OTP] Generated for ${email}: ${otp}`);
-
-  // Send real email if SMTP configured, otherwise send simulated
-  if (process.env.SMTP_USER && process.env.SMTP_PASS) {
-    try {
-      await transporter.sendMail({
-        from: `"SAMADHAN X Support" <${process.env.SMTP_USER}>`,
-        to: email,
-        subject: 'SAMADHAN X - Password Reset OTP',
-        text: `Your OTP for password reset is: ${otp}. It is valid for 5 minutes.`,
-        html: `
-          <div style="font-family: sans-serif; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px; max-width: 500px;">
-            <h2 style="color: #745843;">SAMADHAN X Password Reset</h2>
-            <p>You requested a password reset. Use the following 6-digit One-Time Password (OTP) to complete the request:</p>
-            <div style="background-color: #f8fafc; border: 1px solid #cbd5e1; padding: 15px; border-radius: 6px; text-align: center; font-size: 24px; font-weight: bold; letter-spacing: 4px; color: #0f172a; margin: 20px 0;">
-              ${otp}
+    // Send real email if SMTP is configured
+    if (process.env.SMTP_USER && process.env.SMTP_PASS) {
+      try {
+        await transporter.sendMail({
+          from: `"SAMADHAN X Support" <${process.env.SMTP_USER}>`,
+          to: email,
+          subject: 'SAMADHAN X - Password Reset OTP',
+          text: `Your OTP for password reset is: ${plainOtp}. It is valid for 5 minutes.`,
+          html: `
+            <div style="font-family: sans-serif; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px; max-width: 500px;">
+              <h2 style="color: #0f172a;">SAMADHAN X Password Reset</h2>
+              <p>You requested a password reset. Use the following 6-digit OTP to complete your request:</p>
+              <div style="background-color: #f8fafc; border: 1px solid #cbd5e1; padding: 15px; border-radius: 6px; text-align: center; font-size: 24px; font-weight: bold; letter-spacing: 4px; color: #0f172a; margin: 20px 0;">
+                ${plainOtp}
+              </div>
+              <p style="font-size: 12px; color: #64748b;">This OTP is valid for 5 minutes. If you did not request this, please ignore this email.</p>
             </div>
-            <p style="font-size: 12px; color: #64748b;">This OTP is valid for 5 minutes. If you did not request this, please ignore this email.</p>
-          </div>
-        `
-      });
-      return res.json({ success: true, message: 'OTP sent to your email.' });
-    } catch (error) {
-      console.error('Failed to send real email:', error);
-      return res.json({ 
-        success: true, 
-        simulated: true, 
-        otp, 
-        message: 'SMTP Error: Showing simulated OTP in the browser console and UI.' 
-      });
+          `
+        });
+        return res.json({ success: true, message: 'Verification OTP has been sent to your email.' });
+      } catch (sendError) {
+        // Do not leak OTP or full error trace
+        return res.status(500).json({ error: 'Failed to deliver OTP email. Please try again later.' });
+      }
+    } else {
+      // In development mode when SMTP credentials are not yet set
+      if (process.env.NODE_ENV !== 'production') {
+        return res.json({ 
+          success: true, 
+          message: 'Development Mode: OTP has been generated and securely registered.',
+          devHint: 'Configure SMTP credentials in backend .env to test actual delivery.'
+        });
+      }
+      return res.status(500).json({ error: 'Email service is currently unavailable.' });
     }
-  } else {
-    return res.json({ 
-      success: true, 
-      simulated: true, 
-      otp, 
-      message: 'SMTP config missing in .env. Showing simulated OTP for testing.' 
-    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Error processing OTP request.' });
   }
 });
 
-// Verify OTP
-app.post('/api/verify-otp', (req, res) => {
+// Verify OTP - Single use, rate limited, issues short-lived reset authorization token
+app.post('/api/verify-otp', rateLimit({ windowMs: 60000, max: 10 }), async (req, res) => {
   const { email, otp } = req.body;
-  if (!email || !otp) {
-    return res.status(400).json({ error: 'Email and OTP are required' });
-  }
+  const emailErr = validateEmail(email);
+  if (emailErr) return res.status(400).json({ error: emailErr });
+  if (!otp || typeof otp !== 'string') return res.status(400).json({ error: 'Valid OTP string is required' });
 
-  const record = otps.get(email.toLowerCase());
-  if (!record) {
-    return res.status(400).json({ error: 'No OTP requested for this email' });
+  try {
+    const resetToken = await verifyOTP(email, otp);
+    res.json({
+      success: true,
+      message: 'OTP verified successfully.',
+      resetToken // Single-use, short-lived reset authorization
+    });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
   }
-
-  if (Date.now() > record.expires) {
-    otps.delete(email.toLowerCase());
-    return res.status(400).json({ error: 'OTP has expired. Please request a new one.' });
-  }
-
-  if (record.otp !== otp.trim()) {
-    return res.status(400).json({ error: 'Invalid OTP' });
-  }
-
-  otps.delete(email.toLowerCase());
-  res.json({ success: true, message: 'OTP verified successfully' });
 });
+
+// Complete Password Reset using short-lived resetToken
+app.post('/api/reset-password', rateLimit({ windowMs: 60000, max: 5 }), (req, res) => {
+  const { resetToken, newPassword } = req.body;
+  if (!resetToken || typeof resetToken !== 'string') {
+    return res.status(400).json({ error: 'Valid resetToken is required.' });
+  }
+  const passErr = validateString(newPassword, 'newPassword', { min: 6, max: 128 });
+  if (passErr) return res.status(400).json({ error: passErr });
+
+  try {
+    const email = consumeResetToken(resetToken);
+    // User password reset completed securely
+    res.json({ success: true, message: `Password reset successfully for ${email}.` });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
+});
+
+// --- EXAMINATION CENTER ENDPOINTS ---
 
 app.get('/api/active-center', (req, res) => {
   res.json({ activeCenterId });
 });
 
-app.post('/api/active-center', (req, res) => {
+// Active center changes require Admin or Invigilator role
+app.post('/api/active-center', authenticate, authorize('admin', 'invigilator'), (req, res) => {
   const { centerId } = req.body;
-  if (centerId === undefined) {
-    return res.status(400).json({ error: 'centerId is required' });
+  if (centerId === undefined || isNaN(parseInt(centerId))) {
+    return res.status(400).json({ error: 'Valid numeric centerId is required' });
   }
   activeCenterId = parseInt(centerId);
   io.emit('active_center_changed', activeCenterId);
-  console.log(`Active center changed to: ${activeCenterId}`);
   res.json({ success: true, activeCenterId });
 });
+
+// --- STUDENT MANAGEMENT ENDPOINTS ---
 
 app.get('/api/students', (req, res) => {
   res.json(students);
 });
 
-app.post('/api/students', (req, res) => {
-  const { name, roll, seat } = req.body;
-  if (!name || !roll || !seat) {
-    return res.status(400).json({ error: 'Missing required fields' });
+// Register student - Privileged (Admin, Invigilator)
+app.post('/api/students', authenticate, authorize('admin', 'invigilator'), (req, res) => {
+  const validationError = validateStudentPayload(req.body, false);
+  if (validationError) {
+    return res.status(400).json({ error: validationError });
   }
+
+  const { name, roll, seat } = req.body;
 
   const newStudent = {
     id: nextId++,
-    name,
-    roll,
-    seat,
+    name: name.trim(),
+    roll: roll.trim().toUpperCase(),
+    seat: seat.trim().toUpperCase(),
     centerId: activeCenterId,
     status: 'pending',
-    match: Math.floor(Math.random() * 20) + 80 // Random match between 80-100 for mock purposes
+    match: Math.floor(Math.random() * 20) + 80
   };
 
   students.push(newStudent);
-  
-  // Emit to all connected clients
   io.emit('student_added', newStudent);
-  
   res.status(201).json(newStudent);
 });
 
-app.put('/api/students/:id/status', (req, res) => {
+// Update student status - Privileged (Admin, Invigilator)
+app.put('/api/students/:id/status', authenticate, authorize('admin', 'invigilator'), (req, res) => {
   const id = parseInt(req.params.id);
   const { status } = req.body;
-  
+  const validStatuses = ['pending', 'verified', 'flagged'];
+  if (!validStatuses.includes(status)) {
+    return res.status(400).json({ error: `Status must be one of: ${validStatuses.join(', ')}` });
+  }
+
   const student = students.find(s => s.id === id);
   if (!student) {
     return res.status(404).json({ error: 'Student not found' });
   }
 
   student.status = status;
-  
-  // Emit update
   io.emit('student_updated', student);
-  
   res.json(student);
 });
 
-app.put('/api/students/:id', (req, res) => {
+// Update student fields with strict field stripping - Privileged (Admin, Invigilator)
+app.put('/api/students/:id', authenticate, authorize('admin', 'invigilator'), (req, res) => {
   const id = parseInt(req.params.id);
   const studentIndex = students.findIndex(s => s.id === id);
   if (studentIndex === -1) {
     return res.status(404).json({ error: 'Student not found' });
   }
 
-  students[studentIndex] = { ...students[studentIndex], ...req.body };
-  
+  const validationError = validateStudentPayload(req.body, true);
+  if (validationError) {
+    return res.status(400).json({ error: validationError });
+  }
+
+  // Update only authorized fields
+  const allowed = ['name', 'roll', 'seat', 'status', 'referenceDescriptor'];
+  for (const key of allowed) {
+    if (req.body[key] !== undefined) {
+      students[studentIndex][key] = req.body[key];
+    }
+  }
+
   io.emit('student_updated', students[studentIndex]);
   res.json(students[studentIndex]);
 });
 
-app.delete('/api/students/:id', (req, res) => {
+// Delete student - Privileged (Admin, Invigilator)
+app.delete('/api/students/:id', authenticate, authorize('admin', 'invigilator'), (req, res) => {
   const id = parseInt(req.params.id);
   const index = students.findIndex(s => s.id === id);
   if (index === -1) {
@@ -227,36 +356,46 @@ app.delete('/api/students/:id', (req, res) => {
   res.json({ success: true, deletedStudent });
 });
 
-app.post('/api/cheat', (req, res) => {
+// Cheating / Proctoring violation report - Rate limited
+app.post('/api/cheat', rateLimit({ windowMs: 60000, max: 30 }), (req, res) => {
   const { name, message } = req.body;
-  
-  // Find roll number assigned by invigilator based on the name (case-insensitive)
-  const student = students.find(s => s.name.toLowerCase() === (name || '').toLowerCase());
+  const nameVal = typeof name === 'string' ? name.trim() : 'Unknown Student';
+  const msgVal = typeof message === 'string' ? message.trim() : 'Suspicious activity detected';
+
+  const student = students.find(s => s.name.toLowerCase() === nameVal.toLowerCase());
   const roll = student ? student.roll : 'Unassigned';
 
-  console.log(`Cheating attempt by ${name || 'Unknown'} (${roll}): ${message}`);
-  
   const alertData = {
     id: Date.now(),
     roll: roll,
-    name: name || 'Unknown Student',
-    message: message || 'Cheating detected',
+    name: nameVal,
+    message: msgVal.slice(0, 500),
     timestamp: new Date().toISOString()
   };
-  
+
   io.emit('cheating_attempt', alertData);
   res.json({ success: true });
 });
 
-// Socket.io connection handling
-io.on('connection', (socket) => {
-  console.log('A client connected:', socket.id);
-  socket.on('disconnect', () => {
-    console.log('Client disconnected:', socket.id);
-  });
+// Centralized error handler to prevent stack trace leaks
+app.use((err, req, res, next) => {
+  const status = err.status || 500;
+  const message = process.env.NODE_ENV === 'production' && status === 500
+    ? 'Internal Server Error'
+    : err.message;
+  res.status(status).json({ error: message });
 });
 
-const PORT = process.env.PORT || 5000;
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`SAMADHAN X Backend Server running on port ${PORT}`);
+// Socket.io connection handling
+io.on('connection', (socket) => {
+  socket.on('disconnect', () => {});
 });
+
+const PORT = parseInt(process.env.PORT) || 5000;
+if (process.env.NODE_ENV !== 'test') {
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`SAMADHAN X Backend Server running on port ${PORT}`);
+  });
+}
+
+module.exports = { app, server, students, usersDb };

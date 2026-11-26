@@ -6,6 +6,7 @@ import SeatMap3D from '../components/SeatMap3D';
 import ProctoringSetup from '../components/ProctoringSetup';
 import { FaceLandmarker, ObjectDetector, FilesetResolver } from "@mediapipe/tasks-vision";
 import Tesseract from 'tesseract.js';
+import { jsPDF } from 'jspdf';
 import { io } from 'socket.io-client';
 
 declare global {
@@ -185,7 +186,7 @@ export default function StudentDashboard() {
       .catch(console.error);
 
     const socket = io(BACKEND_URL);
-    socket.on('exam_broadcasted', (state) => {
+    socket.on('exam_broadcasted', (state: any) => {
       setExamState(state);
     });
 
@@ -348,9 +349,12 @@ export default function StudentDashboard() {
   useEffect(() => {
     if (examStarted && currentQuestion !== prevQuestion.current) {
       if (currentQuestion > 0 && currentQuestion % 2 === 0) {
-        // eslint-disable-next-line
-        setShow360Toast(true);
-        setTimeout(() => setShow360Toast(false), 15000);
+        const timer = setTimeout(() => {
+          setShow360Toast(true);
+          const hideTimer = setTimeout(() => setShow360Toast(false), 15000);
+          return () => clearTimeout(hideTimer);
+        }, 0);
+        return () => clearTimeout(timer);
       }
       prevQuestion.current = currentQuestion;
     }
@@ -666,8 +670,8 @@ export default function StudentDashboard() {
                    </div>
                    <div className="mt-6 flex justify-end">
                      <button onClick={() => {
-                       const doc = new (window as any).jspdf.jsPDF();
-                       const splitText = doc.splitTextToSize(examState.paperText, 180);
+                       const doc = new jsPDF();
+                       const splitText = doc.splitTextToSize(examState.paperText || ' ', 180);
                        doc.text(splitText, 15, 15);
                        doc.save('exam_questions.pdf');
                      }} className="btn-secondary px-6 py-2 flex items-center">

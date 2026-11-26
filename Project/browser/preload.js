@@ -1,7 +1,13 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+// Listener for cheat info requests from the shell
 ipcRenderer.on('request-student-info', (event, reason) => {
-  let email = localStorage.getItem('auth_email') || '';
+  let email = '';
+  try {
+    email = localStorage.getItem('auth_email') || '';
+  } catch (e) {
+    // ignore
+  }
   let name = email ? email.split('@')[0] : 'Unknown Student';
   
   ipcRenderer.send('student-info-reply', {

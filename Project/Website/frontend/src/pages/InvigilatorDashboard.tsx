@@ -4,6 +4,7 @@ import { Users, CheckCircle, AlertCircle, Search, UserCheck, Plus, Trash2, Clock
 import { io } from 'socket.io-client';
 import CameraCaptureModal from '../components/CameraCaptureModal';
 import ExamQuestionOCR from '../components/ExamQuestionOCR';
+import { apiRequest } from '../services/apiService';
 
 interface Student {
   id: number;
@@ -144,19 +145,15 @@ export default function InvigilatorDashboard() {
     setIsAdding(true);
 
     try {
-      const response = await fetch(`${BACKEND_URL}/api/students`, {
+      await apiRequest('/api/students', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newStudent)
       });
-      if (!response.ok) {
-        throw new Error('Network response was not ok');
-      }
       setShowAddModal(false);
       setNewStudent({ name: '', roll: '', seat: '' });
-    } catch(err) {
+    } catch(err: any) {
       console.error(err);
-      alert("Failed to add entry. Please make sure the backend server is running.");
+      alert(err.message || "Failed to add entry. Please make sure the backend server is running.");
     } finally {
       setIsAdding(false);
     }
@@ -180,12 +177,10 @@ export default function InvigilatorDashboard() {
     }
 
     try {
-      const response = await fetch(`${BACKEND_URL}/api/students/${capturingForStudent.id}`, {
+      await apiRequest(`/api/students/${capturingForStudent.id}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ referenceDescriptor: descriptor, status: 'verified' })
       });
-      if (!response.ok) throw new Error('Failed to save face');
     } catch (err) {
       console.error(err);
       // Fallback for UI

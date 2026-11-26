@@ -13,6 +13,7 @@ import {
   FileSpreadsheet
 } from 'lucide-react';
 import { io } from 'socket.io-client';
+import { apiRequest } from '../services/apiService';
 
 interface Student {
   id: number;
@@ -246,9 +247,8 @@ export default function AdminDashboard() {
     const centerName = centerId === 1 ? 'Center 1 (Live - Hall 3)' : STATIC_CENTERS.find(c => c.id === centerId)?.name;
     addLog(`Switched active command telemetry focus to ${centerName}.`, 'info');
     try {
-      await fetch(`${BACKEND_URL}/api/active-center`, {
+      await apiRequest('/api/active-center', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ centerId })
       });
     } catch (err) {
