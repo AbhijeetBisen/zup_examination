@@ -55,7 +55,7 @@ async function runSeed() {
 
       const examRes = await client.query(
         `INSERT INTO examinations (title, description, duration_minutes, status, created_by)
-         VALUES ($1, $2, $3, 'published', $4)
+         VALUES ($1, $2, $3, 'active', $4)
          RETURNING id`,
         [
           'Advanced Algorithms',
@@ -65,6 +65,17 @@ async function runSeed() {
         ]
       );
       examId = examRes.rows[0].id;
+
+      // Enroll seeded student in the sample examination
+      const studentRes = await client.query(`SELECT id FROM users WHERE email = 'shubh@gmail.com' LIMIT 1`);
+      if (studentRes.rows[0]?.id) {
+        await client.query(
+          `INSERT INTO examination_enrollments (examination_id, student_id, center_id, status)
+           VALUES ($1, $2, 1, 'enrolled')
+           ON CONFLICT (examination_id, student_id) DO NOTHING`,
+          [examId, studentRes.rows[0].id]
+        );
+      }
 
       const questions = [
         {

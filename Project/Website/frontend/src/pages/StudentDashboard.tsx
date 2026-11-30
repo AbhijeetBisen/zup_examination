@@ -8,6 +8,7 @@ import { FaceLandmarker, ObjectDetector, FilesetResolver } from "@mediapipe/task
 import Tesseract from 'tesseract.js';
 import { jsPDF } from 'jspdf';
 import { io } from 'socket.io-client';
+import { apiRequest, BACKEND_URL } from '../services/apiService';
 
 declare global {
   interface Window {
@@ -174,10 +175,29 @@ export default function StudentDashboard() {
     paperText: null
   });
   const [timeLeftStr, setTimeLeftStr] = useState("03:00:00");
-
-  const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || (window.location.hostname === 'localhost' ? 'http://127.0.0.1:5000' : `${window.location.protocol}//${window.location.hostname}:5000`);
+  const [eligibleExams, setEligibleExams] = useState<Array<{
+    id: number; title: string; description: string; durationMinutes: number; status: string;
+    attemptStatus?: string | null; score?: number | null; maxScore?: number | null;
+  }>>([]);
+  const [selectedExamId, setSelectedExamId] = useState<number | null>(null);
+  const [activeAttemptId, setActiveAttemptId] = useState<number | null>(null);
+  const [attemptExpiresAt, setAttemptExpiresAt] = useState<number | null>(null);
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [submissionReceipt, setSubmissionReceipt] = useState<{
+    id: number; status: string; score: number; maxScore: number; submittedAt: string;
+  } | null>(null);
 
   useEffect(() => {
+    apiRequest('/api/student/examinations')
+      .then((data) => {
+        if (Array.isArray(data) && data.length > 0) {
+          setEligibleExams(data);
+          const firstOpen = data.find((e) => e.status === 'active' || e.status === 'published') || data[0];
+          setSelectedExamId(firstOpen.id);
+        }
+      })
+      .catch(() => {});
+
     fetch(`${BACKEND_URL}/api/exam-state`)
       .then(res => res.json())
       .then(data => {
@@ -196,15 +216,15 @@ export default function StudentDashboard() {
   }, [BACKEND_URL]);
 
   useEffect(() => {
-    if (!examState.isStarted || !examState.startTime) {
+    const targetEndTime = attemptExpiresAt || (examState.isStarted && examState.startTime ? examState.startTime + examState.durationMs : null);
+    if (!targetEndTime) {
        setTimeLeftStr("03:00:00");
        return;
     }
 
     const interval = setInterval(() => {
       const now = Date.now();
-      const endTime = examState.startTime! + examState.durationMs;
-      const remainingMs = endTime - now;
+      const remainingMs = targetEndTime - now;
 
       if (remainingMs <= 0) {
         setTimeLeftStr("00:00:00");
@@ -223,7 +243,7 @@ export default function StudentDashboard() {
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [examState, examStarted, examTerminated]);
+  }, [examState, attemptExpiresAt, examStarted, examTerminated]);
 
   const studentName = localStorage.getItem('auth_name') || 'Student';
   const studentEmail = localStorage.getItem('auth_email') || 'student@example.com';
@@ -269,13 +289,14 @@ export default function StudentDashboard() {
     initModel();
   }, []);
 
-  const questions = [
+  const fallbackQuestions = [
     { id: 1, text: "Which of the following sorting algorithms has the best average-case time complexity?", options: ["Quick Sort", "Bubble Sort", "Insertion Sort", "Selection Sort"] },
     { id: 2, text: "In a binary search tree, which traversal visits the nodes in sorted order?", options: ["Pre-order", "In-order", "Post-order", "Level-order"] },
     { id: 3, text: "What is the time complexity of searching an element in a hash table with perfect hashing?", options: ["O(1)", "O(n)", "O(log n)", "O(n log n)"] },
     { id: 4, text: "Which data structure is typically used to implement recursion?", options: ["Queue", "Stack", "Linked List", "Tree"] },
     { id: 5, text: "What is the maximum number of edges in a bipartite graph with n vertices?", options: ["n^2 / 4", "n^2 / 2", "n(n-1) / 2", "n - 1"] },
   ];
+  const [questions, setQuestions] = useState(fallbackQuestions);
   const [currentQuestion, setCurrentQuestion] = useState(0);
   const [answers, setAnswers] = useState<Record<number, string>>({});
 
@@ -588,11 +609,27 @@ export default function StudentDashboard() {
                 <span className="w-2 h-2 rounded-full bg-red-500 mr-2 animate-pulse"></span>
                 Live Monitored
               </div>
-              <button onClick={() => {
+              <button onClick={async () => {
                  if (window.confirm("Are you sure you want to submit your exam?")) {
                     setExamTerminated(true);
+                    if (mediaStream) {
+                      mediaStream.getTracks().forEach(track => track.stop());
+                      setMediaStream(null);
+                    }
                     if (window.electronAPI) {
                        window.electronAPI.endExam();
+                    }
+                    if (activeAttemptId) {
+                      try {
+                        const res = await apiRequest(`/api/student/attempts/${activeAttemptId}/submit`, { method: 'POST' });
+                        if (res?.attempt) {
+                          setSubmissionReceipt(res.attempt);
+                          setExamStarted(false);
+                          return;
+                        }
+                      } catch (err) {
+                        console.error('Submission error:', err);
+                      }
                     }
                     alert("Exam submitted successfully!");
                     window.location.reload();
@@ -659,7 +696,12 @@ export default function StudentDashboard() {
                
                <div className="flex justify-between items-center mb-8 mt-4 text-sm font-medium text-slate-500 dark:text-slate-400">
                   <span>Question {currentQuestion + 1} of {questions.length}</span>
-                  <span className="bg-slate-50 dark:bg-slate-800 px-3 py-1 rounded-md border border-slate-200 dark:border-slate-700">+4 Marks | -1 Negative</span>
+                  <div className="flex items-center gap-2">
+                    {saveStatus === 'saving' && <span className="text-xs text-amber-500">Saving...</span>}
+                    {saveStatus === 'saved' && <span className="text-xs text-emerald-500">Saved</span>}
+                    {saveStatus === 'error' && <span className="text-xs text-red-500">Save failed</span>}
+                    <span className="bg-slate-50 dark:bg-slate-800 px-3 py-1 rounded-md border border-slate-200 dark:border-slate-700">+4 Marks | -1 Negative</span>
+                  </div>
                </div>
                
                {examState.paperText ? (
@@ -719,7 +761,19 @@ export default function StudentDashboard() {
                          disabled={!materialsVerified}
                          onChange={() => {
                             if (materialsVerified) {
-                               setAnswers(prev => ({ ...prev, [currentQuestion]: option }))
+                               setAnswers(prev => ({ ...prev, [currentQuestion]: option }));
+                               if (activeAttemptId && questions[currentQuestion]) {
+                                 setSaveStatus('saving');
+                                 apiRequest(`/api/student/attempts/${activeAttemptId}/answers`, {
+                                   method: 'PUT',
+                                   body: JSON.stringify({
+                                     questionId: questions[currentQuestion].id,
+                                     answer: option
+                                   })
+                                 })
+                                 .then(() => setSaveStatus('saved'))
+                                 .catch(() => setSaveStatus('error'));
+                               }
                             }
                          }}
                          className="hidden"
@@ -829,6 +883,41 @@ export default function StudentDashboard() {
           </div>
         </div>
       ) : (
+        <div className="space-y-6">
+          {submissionReceipt && (
+            <div className="bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800 rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-bold text-emerald-800 dark:text-emerald-300">Examination Submitted Successfully</h2>
+                <p className="text-sm text-emerald-700 dark:text-emerald-400">
+                  Attempt #{submissionReceipt.id} • Status: {submissionReceipt.status} • Score: {submissionReceipt.score}/{submissionReceipt.maxScore}
+                </p>
+              </div>
+              <button onClick={() => setSubmissionReceipt(null)} className="px-4 py-1.5 text-xs font-semibold bg-emerald-600 text-white rounded-md">Dismiss</button>
+            </div>
+          )}
+
+          {eligibleExams.length > 0 && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">Eligible Examinations</div>
+                <select
+                  value={selectedExamId ?? ''}
+                  onChange={(e) => setSelectedExamId(parseInt(e.target.value, 10))}
+                  className="mt-1 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md px-3 py-1.5 text-sm font-semibold"
+                >
+                  {eligibleExams.map((ex) => (
+                    <option key={ex.id} value={ex.id}>
+                      {ex.title} ({ex.status}) — {ex.durationMinutes} mins {ex.attemptStatus ? `[${ex.attemptStatus}]` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button onClick={() => setShowProctoring(true)} className="btn-primary py-2 px-5 text-sm font-semibold">
+                Enter Selected Exam
+              </button>
+            </div>
+          )}
+
         <div className="grid lg:grid-cols-3 gap-8">
         {/* Main Content Area */}
         <div className="lg:col-span-2 space-y-8">
@@ -986,15 +1075,53 @@ export default function StudentDashboard() {
           </div>
         </div>
       </div>
+      </div>
       )}
       {show3DMap && <SeatMap3D targetRow={seatingDetails.row} targetCol={seatingDetails.col} onClose={() => setShow3DMap(false)} />}
       {showProctoring && <ProctoringSetup 
-        onComplete={(stream) => { 
+        onComplete={async (stream) => { 
           setMediaStream(stream);
           setShowProctoring(false); 
-          setExamStarted(true);
           sessionStorage.removeItem('show_proctoring');
           sessionStorage.removeItem('proctoring_step');
+
+          if (selectedExamId) {
+            try {
+              const data = await apiRequest(`/api/student/examinations/${selectedExamId}/attempts`, {
+                method: 'POST'
+              });
+              if (data?.attempt) {
+                setActiveAttemptId(data.attempt.id);
+                if (data.attempt.expiresAt) {
+                  setAttemptExpiresAt(new Date(data.attempt.expiresAt).getTime());
+                } else if (typeof data.attempt.remainingSeconds === 'number') {
+                  setAttemptExpiresAt(Date.now() + data.attempt.remainingSeconds * 1000);
+                }
+              }
+              if (Array.isArray(data?.questions) && data.questions.length > 0) {
+                const mappedQs = data.questions.map((q: { id: number; questionText: string; options: string[] }) => ({
+                  id: q.id,
+                  text: q.questionText,
+                  options: Array.isArray(q.options) ? q.options : []
+                }));
+                setQuestions(mappedQs);
+                if (Array.isArray(data?.answers)) {
+                  const restored: Record<number, string> = {};
+                  data.answers.forEach((a: { questionId: number; answerData?: { selected?: string } }) => {
+                    const qIdx = mappedQs.findIndex((mq: { id: number }) => mq.id === a.questionId);
+                    if (qIdx !== -1 && a.answerData?.selected) {
+                      restored[qIdx] = a.answerData.selected;
+                    }
+                  });
+                  setAnswers(restored);
+                }
+              }
+            } catch (err) {
+              console.error('Failed to initialize server attempt:', err);
+            }
+          }
+
+          setExamStarted(true);
           if (window.electronAPI) {
             window.electronAPI.startExam();
           }

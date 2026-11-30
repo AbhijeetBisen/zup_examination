@@ -8,6 +8,9 @@ const nodemailer = require('nodemailer');
 const { checkConnection } = require('./src/db/pool');
 const studentRepository = require('./src/repositories/studentRepository');
 const examRepository = require('./src/repositories/examRepository');
+const questionRepository = require('./src/repositories/questionRepository');
+const attemptRepository = require('./src/repositories/attemptRepository');
+const userRepository = require('./src/repositories/userRepository');
 const incidentRepository = require('./src/repositories/incidentRepository');
 const auditRepository = require('./src/repositories/auditRepository');
 
@@ -197,8 +200,386 @@ app.get('/api/examinations/:id/questions', authenticate, async (req, res, next) 
     if (Number.isNaN(examId)) {
       return res.status(400).json({ error: 'Invalid examination ID' });
     }
-    const questions = await examRepository.getPublicQuestionsByExamId(examId);
+    const questions = await questionRepository.listPublicByExam(examId);
     res.json(questions);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Admin Examination Management
+app.post('/api/examinations', authenticate, authorize('admin'), async (req, res, next) => {
+  try {
+    const { title, description, startTime, endTime, durationMinutes } = req.body;
+    const titleErr = validateString(title, 'title', { min: 2, max: 255 });
+    if (titleErr) return res.status(400).json({ error: titleErr });
+
+    const duration = durationMinutes !== undefined ? parseInt(durationMinutes, 10) : 180;
+    if (Number.isNaN(duration) || duration <= 0 || duration > 600) {
+      return res.status(400).json({ error: 'durationMinutes must be between 1 and 600' });
+    }
+
+    const exam = await examRepository.createExamination({
+      title,
+      description: typeof description === 'string' ? description : '',
+      startTime: startTime || null,
+      endTime: endTime || null,
+      durationMinutes: duration,
+      createdBy: req.user.id
+    });
+
+    await auditRepository.logAction({
+      actorId: req.user.id,
+      action: 'examination.created',
+      resourceType: 'examination',
+      resourceId: exam.id
+    });
+
+    res.status(201).json(exam);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.put('/api/examinations/:id', authenticate, authorize('admin'), async (req, res, next) => {
+  try {
+    const examId = parseInt(req.params.id, 10);
+    if (Number.isNaN(examId)) return res.status(400).json({ error: 'Invalid examination ID' });
+
+    const { title, description, startTime, endTime, durationMinutes } = req.body;
+    if (title !== undefined) {
+      const err = validateString(title, 'title', { min: 2, max: 255 });
+      if (err) return res.status(400).json({ error: err });
+    }
+    if (durationMinutes !== undefined) {
+      const d = parseInt(durationMinutes, 10);
+      if (Number.isNaN(d) || d <= 0 || d > 600) {
+        return res.status(400).json({ error: 'durationMinutes must be between 1 and 600' });
+      }
+    }
+
+    const updated = await examRepository.updateExamination(examId, {
+      title,
+      description,
+      startTime,
+      endTime,
+      durationMinutes: durationMinutes !== undefined ? parseInt(durationMinutes, 10) : undefined
+    });
+    if (!updated) return res.status(404).json({ error: 'Examination not found' });
+
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/examinations/:id/status', authenticate, authorize('admin'), async (req, res, next) => {
+  try {
+    const examId = parseInt(req.params.id, 10);
+    if (Number.isNaN(examId)) return res.status(400).json({ error: 'Invalid examination ID' });
+
+    const { status } = req.body;
+    const validStatuses = ['draft', 'published', 'scheduled', 'active', 'completed', 'archived'];
+    if (!validStatuses.includes(status)) {
+      return res.status(400).json({ error: `Status must be one of: ${validStatuses.join(', ')}` });
+    }
+
+    const exam = await examRepository.findExaminationById(examId);
+    if (!exam) return res.status(404).json({ error: 'Examination not found' });
+
+    if (exam.status !== status && !examRepository.canTransitionStatus(exam.status, status)) {
+      return res.status(400).json({
+        error: `Invalid state transition from '${exam.status}' to '${status}'`
+      });
+    }
+
+    const updated = await examRepository.updateExaminationStatus(examId, status);
+
+    await auditRepository.logAction({
+      actorId: req.user.id,
+      action: 'examination.status_changed',
+      resourceType: 'examination',
+      resourceId: examId,
+      metadata: { from: exam.status, to: status }
+    });
+
+    if (status === 'active') io.emit('exam_started', updated);
+    if (status === 'completed') io.emit('exam_ended', updated);
+
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/examinations/:id/questions/manage', authenticate, authorize('admin', 'invigilator'), async (req, res, next) => {
+  try {
+    const examId = parseInt(req.params.id, 10);
+    if (Number.isNaN(examId)) return res.status(400).json({ error: 'Invalid examination ID' });
+    const questions = await questionRepository.listForStaff(examId);
+    res.json(questions);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/examinations/:id/questions', authenticate, authorize('admin'), async (req, res, next) => {
+  try {
+    const examId = parseInt(req.params.id, 10);
+    if (Number.isNaN(examId)) return res.status(400).json({ error: 'Invalid examination ID' });
+
+    const exam = await examRepository.findExaminationById(examId);
+    if (!exam) return res.status(404).json({ error: 'Examination not found' });
+
+    const { questionText, questionType, marks, options, correctAnswer, orderIndex } = req.body;
+    const qErr = validateString(questionText, 'questionText', { min: 2, max: 5000 });
+    if (qErr) return res.status(400).json({ error: qErr });
+
+    if (!Array.isArray(options) || options.length < 2) {
+      return res.status(400).json({ error: 'options must be an array with at least 2 choices' });
+    }
+    if (!correctAnswer || typeof correctAnswer !== 'string') {
+      return res.status(400).json({ error: 'correctAnswer is required' });
+    }
+
+    const created = await questionRepository.createQuestion({
+      examinationId: examId,
+      questionText,
+      questionType: questionType || 'mcq',
+      marks: marks !== undefined ? parseInt(marks, 10) : 4,
+      options,
+      correctAnswer,
+      orderIndex: orderIndex !== undefined ? parseInt(orderIndex, 10) : 0
+    });
+
+    res.status(201).json(created);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/examinations/:id/questions/:questionId', authenticate, authorize('admin'), async (req, res, next) => {
+  try {
+    const examId = parseInt(req.params.id, 10);
+    const questionId = parseInt(req.params.questionId, 10);
+    if (Number.isNaN(examId) || Number.isNaN(questionId)) {
+      return res.status(400).json({ error: 'Invalid examination or question ID' });
+    }
+    const deleted = await questionRepository.deleteQuestion(examId, questionId);
+    if (!deleted) return res.status(404).json({ error: 'Question not found' });
+    res.json({ success: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/examinations/:id/enrollments', authenticate, authorize('admin', 'invigilator'), async (req, res, next) => {
+  try {
+    const examId = parseInt(req.params.id, 10);
+    if (Number.isNaN(examId)) return res.status(400).json({ error: 'Invalid examination ID' });
+    const enrollments = await examRepository.listEnrollments(examId);
+    res.json(enrollments);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/examinations/:id/enrollments', authenticate, authorize('admin'), async (req, res, next) => {
+  try {
+    const examId = parseInt(req.params.id, 10);
+    if (Number.isNaN(examId)) return res.status(400).json({ error: 'Invalid examination ID' });
+
+    const { studentEmail, studentName, centerId } = req.body;
+    const emailErr = validateEmail(studentEmail);
+    if (emailErr) return res.status(400).json({ error: emailErr });
+
+    const exam = await examRepository.findExaminationById(examId);
+    if (!exam) return res.status(404).json({ error: 'Examination not found' });
+
+    const student = await userRepository.findOrCreateUser(studentEmail, studentName || '');
+    const enrollment = await examRepository.enrollStudent({
+      examinationId: examId,
+      studentId: student.id,
+      centerId: centerId ? parseInt(centerId, 10) : null
+    });
+
+    res.status(201).json(enrollment);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/examinations/:id/submissions', authenticate, authorize('admin', 'invigilator'), async (req, res, next) => {
+  try {
+    const examId = parseInt(req.params.id, 10);
+    if (Number.isNaN(examId)) return res.status(400).json({ error: 'Invalid examination ID' });
+    const submissions = await attemptRepository.listSubmissionsByExam(examId);
+    res.json(submissions);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- STUDENT ATTEMPT LIFECYCLE ENDPOINTS ---
+
+app.get('/api/student/examinations', authenticate, authorize('student', 'admin'), async (req, res, next) => {
+  try {
+    const exams = await examRepository.listEligibleExaminationsForStudent(req.user.id);
+    res.json(exams);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/student/examinations/:id/attempts', authenticate, authorize('student'), async (req, res, next) => {
+  try {
+    const examId = parseInt(req.params.id, 10);
+    if (Number.isNaN(examId)) return res.status(400).json({ error: 'Invalid examination ID' });
+
+    const exam = await examRepository.findExaminationById(examId);
+    if (!exam) return res.status(404).json({ error: 'Examination not found' });
+
+    if (!['published', 'active'].includes(exam.status)) {
+      return res.status(403).json({ error: `Examination is not open for attempts (status: ${exam.status})` });
+    }
+
+    const now = Date.now();
+    if (exam.startTime && now < new Date(exam.startTime).getTime()) {
+      return res.status(403).json({ error: 'Examination has not started yet.' });
+    }
+    if (exam.endTime && now > new Date(exam.endTime).getTime()) {
+      return res.status(403).json({ error: 'Examination window has ended.' });
+    }
+
+    const enrolled = await examRepository.isStudentEnrolled(examId, req.user.id);
+    if (!enrolled) {
+      return res.status(403).json({ error: 'You are not enrolled in this examination.' });
+    }
+
+    const latest = await attemptRepository.findLatestAttempt(examId, req.user.id);
+    if (latest) {
+      if (latest.status === 'submitted' || latest.status === 'terminated') {
+        return res.status(409).json({
+          error: 'You have already completed this examination.',
+          attempt: latest
+        });
+      }
+      if (latest.status === 'in_progress') {
+        if (latest.remainingSeconds <= 0) {
+          const expired = await attemptRepository.submitAttempt(latest.id);
+          return res.status(409).json({
+            error: 'Your attempt time has expired and was automatically submitted.',
+            attempt: expired
+          });
+        }
+        const questions = await questionRepository.listPublicByExam(examId);
+        const answers = await attemptRepository.getAnswersForAttempt(latest.id);
+        return res.json({ attempt: latest, questions, answers });
+      }
+    }
+
+    const attempt = await attemptRepository.createAttempt({
+      examinationId: examId,
+      studentId: req.user.id,
+      durationMinutes: exam.durationMinutes
+    });
+
+    await auditRepository.logAction({
+      actorId: req.user.id,
+      action: 'attempt.started',
+      resourceType: 'student_attempt',
+      resourceId: attempt.id,
+      metadata: { examinationId: examId }
+    });
+
+    const questions = await questionRepository.listPublicByExam(examId);
+    res.status(201).json({ attempt, questions, answers: [] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/student/attempts/:attemptId', authenticate, authorize('student'), async (req, res, next) => {
+  try {
+    const attemptId = parseInt(req.params.attemptId, 10);
+    if (Number.isNaN(attemptId)) return res.status(400).json({ error: 'Invalid attempt ID' });
+
+    let attempt = await attemptRepository.findById(attemptId);
+    if (!attempt) return res.status(404).json({ error: 'Attempt not found' });
+    if (attempt.studentId !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden: You do not own this attempt' });
+    }
+
+    if (attempt.status === 'in_progress' && attempt.remainingSeconds <= 0) {
+      attempt = await attemptRepository.submitAttempt(attemptId);
+    }
+
+    const questions = await questionRepository.listPublicByExam(attempt.examinationId);
+    const answers = await attemptRepository.getAnswersForAttempt(attemptId);
+    res.json({ attempt, questions, answers });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.put('/api/student/attempts/:attemptId/answers', authenticate, authorize('student'), async (req, res, next) => {
+  try {
+    const attemptId = parseInt(req.params.attemptId, 10);
+    if (Number.isNaN(attemptId)) return res.status(400).json({ error: 'Invalid attempt ID' });
+
+    const { questionId, answer } = req.body;
+    const qId = parseInt(questionId, 10);
+    if (Number.isNaN(qId) || answer === undefined) {
+      return res.status(400).json({ error: 'questionId and answer are required' });
+    }
+
+    const attempt = await attemptRepository.findById(attemptId);
+    if (!attempt) return res.status(404).json({ error: 'Attempt not found' });
+    if (attempt.studentId !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden: You do not own this attempt' });
+    }
+    if (attempt.status !== 'in_progress') {
+      return res.status(409).json({ error: `Cannot modify answers for attempt in '${attempt.status}' status` });
+    }
+    if (attempt.remainingSeconds <= 0) {
+      await attemptRepository.submitAttempt(attemptId);
+      return res.status(409).json({ error: 'Attempt time has expired and cannot be modified' });
+    }
+
+    const saved = await attemptRepository.saveAnswer({
+      attemptId,
+      questionId: qId,
+      answerData: { selected: answer }
+    });
+
+    res.json({ success: true, answer: saved, remainingSeconds: attempt.remainingSeconds });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/student/attempts/:attemptId/submit', authenticate, authorize('student'), async (req, res, next) => {
+  try {
+    const attemptId = parseInt(req.params.attemptId, 10);
+    if (Number.isNaN(attemptId)) return res.status(400).json({ error: 'Invalid attempt ID' });
+
+    const attempt = await attemptRepository.findById(attemptId);
+    if (!attempt) return res.status(404).json({ error: 'Attempt not found' });
+    if (attempt.studentId !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden: You do not own this attempt' });
+    }
+
+    const submitted = await attemptRepository.submitAttempt(attemptId);
+
+    await auditRepository.logAction({
+      actorId: req.user.id,
+      action: 'attempt.submitted',
+      resourceType: 'student_attempt',
+      resourceId: attemptId,
+      metadata: { score: submitted.score, maxScore: submitted.maxScore }
+    });
+
+    res.json({ success: true, attempt: submitted });
   } catch (err) {
     next(err);
   }
@@ -476,6 +857,39 @@ app.get('/api/incidents', authenticate, authorize('admin', 'invigilator'), async
   }
 });
 
+app.patch('/api/incidents/:id/review', authenticate, authorize('admin', 'invigilator'), async (req, res, next) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (Number.isNaN(id)) return res.status(400).json({ error: 'Invalid incident ID' });
+
+    const { reviewStatus, resolutionNotes } = req.body;
+    const validReviewStatuses = ['pending', 'reviewed', 'dismissed', 'confirmed'];
+    if (!validReviewStatuses.includes(reviewStatus)) {
+      return res.status(400).json({ error: `reviewStatus must be one of: ${validReviewStatuses.join(', ')}` });
+    }
+
+    const updated = await incidentRepository.reviewIncident(id, {
+      reviewStatus,
+      reviewedBy: req.user.id,
+      resolutionNotes: typeof resolutionNotes === 'string' ? resolutionNotes.slice(0, 1000) : ''
+    });
+
+    if (!updated) return res.status(404).json({ error: 'Incident not found' });
+
+    await auditRepository.logAction({
+      actorId: req.user.id,
+      action: 'incident.reviewed',
+      resourceType: 'proctoring_incident',
+      resourceId: id,
+      metadata: { reviewStatus }
+    });
+
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.post('/api/cheat', rateLimit({ windowMs: 60000, max: 30 }), async (req, res, next) => {
   try {
     const { name, message, incidentType, severity } = req.body;
@@ -514,7 +928,7 @@ app.use((err, req, res, next) => {
 
 // Socket.io connection handling
 io.on('connection', (socket) => {
-  socket.on('disconnect', () => { });
+  socket.on('disconnect', () => {});
 });
 
 const PORT = parseInt(process.env.PORT, 10) || 5000;

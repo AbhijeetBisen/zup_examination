@@ -22,7 +22,8 @@ interface CheatingAlert {
   roll: string;
   name: string;
   message: string;
-  timestamp: number;
+  timestamp: number | string;
+  reviewStatus?: string;
 }
 
 const STATIC_CENTERS = [
@@ -100,8 +101,16 @@ export default function InvigilatorDashboard() {
       })
       .catch(err => console.error('Failed to fetch students', err));
 
+    apiRequest('/api/incidents')
+      .then(data => {
+        if (Array.isArray(data)) {
+          setCheatingAlerts(data.slice(0, 10));
+        }
+      })
+      .catch(() => {});
+
     const socket = io(BACKEND_URL);
-    
+
     socket.on('active_center_changed', (centerId: number) => {
       setActiveCenterId(centerId);
     });
@@ -151,7 +160,7 @@ export default function InvigilatorDashboard() {
       });
       setShowAddModal(false);
       setNewStudent({ name: '', roll: '', seat: '' });
-    } catch(err: any) {
+    } catch (err: any) {
       console.error(err);
       alert(err.message || "Failed to add entry. Please make sure the backend server is running.");
     } finally {
@@ -161,10 +170,10 @@ export default function InvigilatorDashboard() {
 
   const handleCaptureFace = async (descriptor: number[]) => {
     if (!capturingForStudent) return;
-    
+
     // Check for duplicate face
     const euclideanDistance = (a: number[], b: number[]) => Math.sqrt(a.reduce((sum, val, i) => sum + Math.pow(val - b[i], 2), 0));
-    
+
     const duplicateStudent = students.find(s => {
       if (!s.referenceDescriptor || s.id === capturingForStudent.id) return false;
       return euclideanDistance(descriptor, s.referenceDescriptor) < 0.55;
@@ -192,11 +201,23 @@ export default function InvigilatorDashboard() {
   const handleDeleteStudent = async (studentId: number) => {
     setStudents(prev => prev.filter(s => s.id !== studentId));
     try {
-      await fetch(`${BACKEND_URL}/api/students/${studentId}`, {
+      await apiRequest(`/api/students/${studentId}`, {
         method: 'DELETE'
       });
-    } catch(err) {
+    } catch (err) {
       console.error('Backend offline, deleted locally', err);
+    }
+  };
+
+  const handleReviewIncident = async (incidentId: string | number, reviewStatus: 'confirmed' | 'dismissed') => {
+    try {
+      const updated = await apiRequest(`/api/incidents/${incidentId}/review`, {
+        method: 'PATCH',
+        body: JSON.stringify({ reviewStatus })
+      });
+      setCheatingAlerts(prev => prev.map(a => a.id === incidentId ? { ...a, reviewStatus: updated.reviewStatus } : a));
+    } catch (err) {
+      console.error('Failed to review incident:', err);
     }
   };
 
@@ -216,11 +237,11 @@ export default function InvigilatorDashboard() {
     return [...mockBase, ...backendStudentsForCenter];
   }, [activeCenterId, students]);
 
-  const filteredStudents = activeStudents.filter(s => 
-    s.roll.toLowerCase().includes(searchTerm.toLowerCase()) || 
+  const filteredStudents = activeStudents.filter(s =>
+    s.roll.toLowerCase().includes(searchTerm.toLowerCase()) ||
     s.name.toLowerCase().includes(searchTerm.toLowerCase())
   );
-  
+
   const getActiveCenterStats = () => {
     if (activeCenterId === 1) {
       const backendStudents = students.filter(s => (s.centerId || 1) === 1);
@@ -270,7 +291,7 @@ export default function InvigilatorDashboard() {
           </h2>
           <AnimatePresence>
             {cheatingAlerts.map(alert => (
-              <motion.div 
+              <motion.div
                 key={alert.id}
                 initial={{ opacity: 0, y: -10 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -281,8 +302,30 @@ export default function InvigilatorDashboard() {
                   <p className="font-semibold text-red-800 dark:text-red-300 text-sm mb-1">Roll: {alert.roll} ({alert.name})</p>
                   <p className="text-red-600 dark:text-red-400 text-sm">{alert.message}</p>
                 </div>
-                <div className="text-xs font-medium text-red-500 bg-red-100 dark:bg-red-900/30 px-2 py-1 rounded-md">
-                  {new Date(alert.timestamp).toLocaleTimeString()}
+                <div className="flex items-center space-x-2">
+                  {(!alert.reviewStatus || alert.reviewStatus === 'pending') ? (
+                    <>
+                      <button
+                        onClick={() => handleReviewIncident(alert.id, 'confirmed')}
+                        className="px-2.5 py-1 text-xs font-semibold bg-red-600 text-white rounded hover:bg-red-700"
+                      >
+                        Confirm
+                      </button>
+                      <button
+                        onClick={() => handleReviewIncident(alert.id, 'dismissed')}
+                        className="px-2.5 py-1 text-xs font-semibold bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded hover:bg-slate-300"
+                      >
+                        Dismiss
+                      </button>
+                    </>
+                  ) : (
+                    <span className="text-xs font-semibold uppercase px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                      {alert.reviewStatus}
+                    </span>
+                  )}
+                  <div className="text-xs font-medium text-red-500 bg-red-100 dark:bg-red-900/30 px-2 py-1 rounded-md">
+                    {new Date(alert.timestamp).toLocaleTimeString()}
+                  </div>
                 </div>
               </motion.div>
             ))}
@@ -331,9 +374,9 @@ export default function InvigilatorDashboard() {
           <div className="flex items-center space-x-3">
             <div className="relative">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
-              <input 
-                type="text" 
-                placeholder="Search roll no..." 
+              <input
+                type="text"
+                placeholder="Search roll no..."
                 className="pl-9 pr-4 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 w-64 shadow-sm"
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
@@ -357,50 +400,50 @@ export default function InvigilatorDashboard() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {filteredStudents.map((student) => (
-                  <motion.tr 
-                    key={student.id} 
-                    initial={{ opacity: 0 }} 
-                    animate={{ opacity: 1 }} 
-                    className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors group"
-                  >
-                    <td className="p-4 pl-6 font-medium text-slate-900 dark:text-white">{student.roll}</td>
-                    <td className="p-4 text-slate-700 dark:text-slate-300">{student.name}</td>
-                    <td className="p-4 text-slate-600 dark:text-slate-400 font-mono text-sm">{student.seat}</td>
-                    <td className="p-4">
-                      {student.referenceDescriptor ? (
-                        <span className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-900/20 dark:border-emerald-800/30 dark:text-emerald-400">
-                          <CheckCircle size={12} className="mr-1" /> Face Saved
-                        </span>
-                      ) : (
-                        <button 
-                          onClick={() => setCapturingForStudent(student)} 
-                          className="flex items-center p-1.5 px-3 bg-primary-50 text-primary-600 hover:bg-primary-100 dark:bg-primary-900/20 dark:text-primary-400 rounded-md border border-primary-200 dark:border-primary-800/30 transition-colors shadow-sm" 
-                          title="Capture Reference Face"
-                        >
-                          <Camera size={14} className="mr-1.5" /> <span className="text-xs font-medium">Capture</span>
-                        </button>
-                      )}
-                    </td>
-                    <td className="p-4">
-                      <div className="flex items-center space-x-2">
-                        {getStatusIcon(student.status)}
-                        <span className="capitalize text-sm font-medium text-slate-700 dark:text-slate-300">{student.status}</span>
-                      </div>
-                    </td>
-                    <td className="p-4 pr-6 text-right">
-                      <div className="flex items-center justify-end space-x-2">
-                        <button
-                          onClick={() => handleDeleteStudent(student.id)}
-                          className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 p-1.5 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors bg-white dark:bg-slate-900 shadow-sm"
-                          title="Delete Entry"
-                        >
-                          <Trash2 size={16} />
-                        </button>
-                      </div>
-                    </td>
-                  </motion.tr>
-                ))}
+              {filteredStudents.map((student) => (
+                <motion.tr
+                  key={student.id}
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors group"
+                >
+                  <td className="p-4 pl-6 font-medium text-slate-900 dark:text-white">{student.roll}</td>
+                  <td className="p-4 text-slate-700 dark:text-slate-300">{student.name}</td>
+                  <td className="p-4 text-slate-600 dark:text-slate-400 font-mono text-sm">{student.seat}</td>
+                  <td className="p-4">
+                    {student.referenceDescriptor ? (
+                      <span className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-900/20 dark:border-emerald-800/30 dark:text-emerald-400">
+                        <CheckCircle size={12} className="mr-1" /> Face Saved
+                      </span>
+                    ) : (
+                      <button
+                        onClick={() => setCapturingForStudent(student)}
+                        className="flex items-center p-1.5 px-3 bg-primary-50 text-primary-600 hover:bg-primary-100 dark:bg-primary-900/20 dark:text-primary-400 rounded-md border border-primary-200 dark:border-primary-800/30 transition-colors shadow-sm"
+                        title="Capture Reference Face"
+                      >
+                        <Camera size={14} className="mr-1.5" /> <span className="text-xs font-medium">Capture</span>
+                      </button>
+                    )}
+                  </td>
+                  <td className="p-4">
+                    <div className="flex items-center space-x-2">
+                      {getStatusIcon(student.status)}
+                      <span className="capitalize text-sm font-medium text-slate-700 dark:text-slate-300">{student.status}</span>
+                    </div>
+                  </td>
+                  <td className="p-4 pr-6 text-right">
+                    <div className="flex items-center justify-end space-x-2">
+                      <button
+                        onClick={() => handleDeleteStudent(student.id)}
+                        className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 p-1.5 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors bg-white dark:bg-slate-900 shadow-sm"
+                        title="Delete Entry"
+                      >
+                        <Trash2 size={16} />
+                      </button>
+                    </div>
+                  </td>
+                </motion.tr>
+              ))}
               {filteredStudents.length === 0 && (
                 <tr>
                   <td colSpan={6} className="p-12 text-center text-slate-500 bg-slate-50/50 dark:bg-slate-900/20">
@@ -425,15 +468,15 @@ export default function InvigilatorDashboard() {
             <form onSubmit={handleAddStudent} className="space-y-4">
               <div>
                 <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">Student Name</label>
-                <input required type="text" value={newStudent.name} onChange={e => setNewStudent({...newStudent, name: e.target.value})} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 text-slate-900 dark:text-white" placeholder="John Doe" />
+                <input required type="text" value={newStudent.name} onChange={e => setNewStudent({ ...newStudent, name: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 text-slate-900 dark:text-white" placeholder="John Doe" />
               </div>
               <div>
                 <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">Roll Number</label>
-                <input required type="text" value={newStudent.roll} onChange={e => setNewStudent({...newStudent, roll: e.target.value})} className="input-field" placeholder="CS-2026-001" />
+                <input required type="text" value={newStudent.roll} onChange={e => setNewStudent({ ...newStudent, roll: e.target.value })} className="input-field" placeholder="CS-2026-001" />
               </div>
               <div>
                 <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">Assigned Seat</label>
-                <input required type="text" value={newStudent.seat} onChange={e => setNewStudent({...newStudent, seat: e.target.value})} className="input-field" placeholder="A-12" />
+                <input required type="text" value={newStudent.seat} onChange={e => setNewStudent({ ...newStudent, seat: e.target.value })} className="input-field" placeholder="A-12" />
               </div>
               <div className="flex justify-end space-x-3 mt-8 pt-4 border-t border-slate-100 dark:border-slate-800">
                 <button type="button" onClick={() => setShowAddModal(false)} className="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white transition-colors">Cancel</button>
@@ -448,7 +491,7 @@ export default function InvigilatorDashboard() {
       )}
 
       {capturingForStudent && (
-        <CameraCaptureModal 
+        <CameraCaptureModal
           studentName={capturingForStudent.name}
           onClose={() => setCapturingForStudent(null)}
           onCapture={handleCaptureFace}

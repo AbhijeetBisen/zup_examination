@@ -39,7 +39,23 @@ async function listIncidents(limit = 50) {
   return res.rows;
 }
 
+async function reviewIncident(id, { reviewStatus, reviewedBy, resolutionNotes = '' }) {
+  const res = await query(
+    `UPDATE proctoring_incidents
+     SET review_status = $2, reviewed_by = $3, resolution_notes = $4
+     WHERE id = $1
+     RETURNING id, attempt_id AS "attemptId", center_student_id AS "centerStudentId",
+               student_name AS name, roll_number AS roll, incident_type AS "incidentType",
+               severity, description AS message, occurred_at AS timestamp,
+               review_status AS "reviewStatus", reviewed_by AS "reviewedBy",
+               resolution_notes AS "resolutionNotes"`,
+    [id, reviewStatus, reviewedBy, resolutionNotes.trim()]
+  );
+  return res.rows[0] || null;
+}
+
 module.exports = {
   createIncident,
-  listIncidents
+  listIncidents,
+  reviewIncident
 };
