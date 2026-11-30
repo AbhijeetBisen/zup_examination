@@ -1,12 +1,55 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const http = require('http');
 
 process.env.NODE_ENV = 'test';
 process.env.PORT = '5099';
-const { app, server } = require('../server');
-const { generateAuthToken, usersDb } = require('../src/middleware/auth');
+
+const poolModule = require('../src/db/pool');
+const userRepository = require('../src/repositories/userRepository');
+const examRepository = require('../src/repositories/examRepository');
+const studentRepository = require('../src/repositories/studentRepository');
+const incidentRepository = require('../src/repositories/incidentRepository');
+const auditRepository = require('../src/repositories/auditRepository');
+
+const { generateAuthToken } = require('../src/middleware/auth');
 const { createOTPRecord, verifyOTP, consumeResetToken } = require('../src/services/otpService');
+
+const seededUsers = new Map([
+  ['shubh@gmail.com', { id: 1, email: 'shubh@gmail.com', name: 'Shubh', role: 'student', status: 'active' }],
+  ['harsh@gmail.com', { id: 2, email: 'harsh@gmail.com', name: 'Harsh', role: 'invigilator', status: 'active' }],
+  ['admin@samadhan.com', { id: 3, email: 'admin@samadhan.com', name: 'Admin', role: 'admin', status: 'active' }]
+]);
+
+let mockStudents = [];
+let mockNextId = 1;
+let mockExamState = { isStarted: false, startTime: null, durationMs: 10800000, paperText: null };
+
+// Stub repositories for isolated unit/integration testing without live DB credentials
+poolModule.checkConnection = async () => ({ now: new Date().toISOString() });
+userRepository.findByEmail = async (email) => seededUsers.get(email.toLowerCase().trim()) || null;
+userRepository.findOrCreateUser = async (email, name) => {
+  const key = email.toLowerCase().trim();
+  if (seededUsers.has(key)) return seededUsers.get(key);
+  const u = { id: seededUsers.size + 1, email: key, name: name || key.split('@')[0], role: 'student', status: 'active' };
+  seededUsers.set(key, u);
+  return u;
+};
+examRepository.getExamState = async () => mockExamState;
+examRepository.broadcastExam = async (paperText) => {
+  mockExamState = { isStarted: true, startTime: Date.now(), durationMs: 10800000, paperText };
+  return mockExamState;
+};
+examRepository.getActiveCenterId = async () => 1;
+studentRepository.listStudents = async () => mockStudents;
+studentRepository.createStudent = async ({ name, roll, seat, centerId, matchScore }) => {
+  const s = { id: mockNextId++, name: name.trim(), roll: roll.trim().toUpperCase(), seat: seat.trim().toUpperCase(), centerId, status: 'pending', match: matchScore };
+  mockStudents.push(s);
+  return s;
+};
+incidentRepository.createIncident = async (data) => ({ id: 1, ...data, timestamp: new Date().toISOString() });
+auditRepository.logAction = async () => {};
+
+const { server } = require('../server');
 
 let baseUrl;
 
@@ -57,7 +100,7 @@ test('2. Authentication: Privileged endpoint rejects unauthenticated requests', 
 });
 
 test('3. Authorization: Student role is forbidden from broadcast-exam', async () => {
-  const student = usersDb.get('shubh@gmail.com');
+  const student = seededUsers.get('shubh@gmail.com');
   const token = generateAuthToken(student);
 
   const res = await request('/api/broadcast-exam', {
@@ -70,7 +113,7 @@ test('3. Authorization: Student role is forbidden from broadcast-exam', async ()
 });
 
 test('4. Authorization: Admin role is authorized to broadcast-exam', async () => {
-  const admin = usersDb.get('admin@samadhan.com');
+  const admin = seededUsers.get('admin@samadhan.com');
   const token = generateAuthToken(admin);
 
   const res = await request('/api/broadcast-exam', {
@@ -83,10 +126,9 @@ test('4. Authorization: Admin role is authorized to broadcast-exam', async () =>
 });
 
 test('5. Input Validation: Rejects invalid or unexpected fields on student registration', async () => {
-  const admin = usersDb.get('admin@samadhan.com');
+  const admin = seededUsers.get('admin@samadhan.com');
   const token = generateAuthToken(admin);
 
-  // Missing fields
   const resMissing = await request('/api/students', {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}` },
@@ -94,7 +136,6 @@ test('5. Input Validation: Rejects invalid or unexpected fields on student regis
   });
   assert.strictEqual(resMissing.status, 400);
 
-  // Unexpected injected field
   const resInject = await request('/api/students', {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}` },
@@ -115,7 +156,6 @@ test('6. OTP Security: Never exposes plaintext OTP in response or storage', asyn
     body: JSON.stringify({ email: 'test_student@example.com' })
   });
   assert.strictEqual(res.status, 200);
-  // Plaintext OTP should never be present in API output
   assert.strictEqual(res.body.otp, undefined);
 });
 
@@ -125,24 +165,20 @@ test('7. OTP Service: Generates secure OTP, checks expiration & rate-limited res
   assert.strictEqual(typeof otp, 'string');
   assert.strictEqual(otp.length, 6);
 
-  // Immediate resend should trigger cooldown 429
   await assert.rejects(
     async () => { await createOTPRecord(email); },
     (err) => err.status === 429
   );
 
-  // Verification produces single-use reset authorization token
   const resetToken = await verifyOTP(email, otp);
   assert.strictEqual(typeof resetToken, 'string');
   assert.strictEqual(resetToken.length, 64);
 
-  // Second verify attempt must fail (single-use)
   await assert.rejects(
     async () => { await verifyOTP(email, otp); },
     (err) => err.status === 400
   );
 
-  // Consuming reset token succeeds once and then invalidates
   const verifiedEmail = consumeResetToken(resetToken);
   assert.strictEqual(verifiedEmail, email);
   assert.throws(() => consumeResetToken(resetToken));

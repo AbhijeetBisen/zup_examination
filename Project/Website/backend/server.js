@@ -5,9 +5,13 @@ const { Server } = require('socket.io');
 const cors = require('cors');
 const nodemailer = require('nodemailer');
 
+const { checkConnection } = require('./src/db/pool');
+const studentRepository = require('./src/repositories/studentRepository');
+const examRepository = require('./src/repositories/examRepository');
+const incidentRepository = require('./src/repositories/incidentRepository');
+const auditRepository = require('./src/repositories/auditRepository');
+
 const {
-  usersDb,
-  getUser,
   getOrCreateUser,
   generateAuthToken,
   authenticate,
@@ -85,18 +89,6 @@ function rateLimit({ windowMs = 60000, max = 30 } = {}) {
   };
 }
 
-// In-memory data store for Phase 1
-let students = [];
-let activeCenterId = 1;
-let nextId = 1;
-
-let examState = {
-  isStarted: false,
-  startTime: null,
-  durationMs: 3 * 60 * 60 * 1000, // 3 hours
-  paperText: null
-};
-
 // Configure SMTP transport
 const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST || 'smtp.gmail.com',
@@ -108,64 +100,112 @@ const transporter = nodemailer.createTransport({
   },
 });
 
-// --- AUTHENTICATION & SESSION ENDPOINTS ---
+// --- HEALTH CHECK ---
 
-/**
- * Exchange authenticated user credentials or Firebase login for a verified backend session token.
- * Validates role from the trusted backend database rather than trusting client claims.
- */
-app.post('/api/auth/token', rateLimit({ windowMs: 60000, max: 20 }), (req, res) => {
-  const { email, name, role } = req.body;
-  const emailErr = validateEmail(email);
-  if (emailErr) return res.status(400).json({ error: emailErr });
-
-  // Get or register user in backend-trusted DB. Role is strictly assigned by backend.
-  const user = getOrCreateUser(email, name, role);
-  const token = generateAuthToken(user);
-
-  res.json({
-    token,
-    user: {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      role: user.role
-    }
-  });
+app.get('/api/health', async (req, res) => {
+  try {
+    await checkConnection();
+    res.json({ status: 'ok', database: 'connected' });
+  } catch (err) {
+    res.status(503).json({ status: 'degraded', database: 'disconnected' });
+  }
 });
 
-/**
- * Returns currently authenticated user profile
- */
+// --- AUTHENTICATION & SESSION ENDPOINTS ---
+
+app.post('/api/auth/token', rateLimit({ windowMs: 60000, max: 20 }), async (req, res, next) => {
+  try {
+    const { email, name } = req.body;
+    const emailErr = validateEmail(email);
+    if (emailErr) return res.status(400).json({ error: emailErr });
+
+    const user = await getOrCreateUser(email, name);
+    const token = generateAuthToken(user);
+
+    await auditRepository.logAction({
+      actorId: user.id,
+      action: 'auth.token_issued',
+      resourceType: 'user',
+      resourceId: user.id
+    });
+
+    res.json({
+      token,
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role
+      }
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.get('/api/auth/me', authenticate, (req, res) => {
   res.json({ user: req.user });
 });
 
-// --- EXAM STATE ENDPOINTS ---
+// --- EXAM STATE & EXAMINATION ENDPOINTS ---
 
-app.get('/api/exam-state', (req, res) => {
-  res.json(examState);
-});
-
-// Broadcast Exam - Privileged to Admin and Invigilator
-app.post('/api/broadcast-exam', authenticate, authorize('admin', 'invigilator'), (req, res) => {
-  const { paperText } = req.body;
-  const err = validateString(paperText, 'paperText', { min: 1, max: 100000 });
-  if (err) {
-    return res.status(400).json({ error: err });
+app.get('/api/exam-state', async (req, res, next) => {
+  try {
+    const examState = await examRepository.getExamState();
+    res.json(examState);
+  } catch (err) {
+    next(err);
   }
-
-  examState.isStarted = true;
-  examState.startTime = Date.now();
-  examState.paperText = paperText;
-
-  io.emit('exam_broadcasted', examState);
-  res.json({ success: true, examState });
 });
 
-// --- OTP & PASSWORD RECOVERY (SECURE IMPLEMENTATION) ---
+app.post('/api/broadcast-exam', authenticate, authorize('admin', 'invigilator'), async (req, res, next) => {
+  try {
+    const { paperText } = req.body;
+    const err = validateString(paperText, 'paperText', { min: 1, max: 100000 });
+    if (err) {
+      return res.status(400).json({ error: err });
+    }
 
-// Generate and send OTP - Rate limited, never returns OTP to client, hashes before storing
+    const examState = await examRepository.broadcastExam(paperText);
+
+    await auditRepository.logAction({
+      actorId: req.user.id,
+      action: 'exam.broadcasted',
+      resourceType: 'platform_state',
+      resourceId: 'exam_state'
+    });
+
+    io.emit('exam_broadcasted', examState);
+    res.json({ success: true, examState });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/examinations', authenticate, async (req, res, next) => {
+  try {
+    const exams = await examRepository.listExaminations();
+    res.json(exams);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/examinations/:id/questions', authenticate, async (req, res, next) => {
+  try {
+    const examId = parseInt(req.params.id, 10);
+    if (Number.isNaN(examId)) {
+      return res.status(400).json({ error: 'Invalid examination ID' });
+    }
+    const questions = await examRepository.getPublicQuestionsByExamId(examId);
+    res.json(questions);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- OTP & PASSWORD RECOVERY ---
+
 app.post('/api/send-otp', rateLimit({ windowMs: 60000, max: 5 }), async (req, res) => {
   const { email } = req.body;
   const emailErr = validateEmail(email);
@@ -176,7 +216,6 @@ app.post('/api/send-otp', rateLimit({ windowMs: 60000, max: 5 }), async (req, re
   try {
     const plainOtp = await createOTPRecord(email);
 
-    // Send real email if SMTP is configured
     if (process.env.SMTP_USER && process.env.SMTP_PASS) {
       try {
         await transporter.sendMail({
@@ -197,14 +236,12 @@ app.post('/api/send-otp', rateLimit({ windowMs: 60000, max: 5 }), async (req, re
         });
         return res.json({ success: true, message: 'Verification OTP has been sent to your email.' });
       } catch (sendError) {
-        // Do not leak OTP or full error trace
         return res.status(500).json({ error: 'Failed to deliver OTP email. Please try again later.' });
       }
     } else {
-      // In development mode when SMTP credentials are not yet set
       if (process.env.NODE_ENV !== 'production') {
-        return res.json({ 
-          success: true, 
+        return res.json({
+          success: true,
           message: 'Development Mode: OTP has been generated and securely registered.',
           devHint: 'Configure SMTP credentials in backend .env to test actual delivery.'
         });
@@ -216,7 +253,6 @@ app.post('/api/send-otp', rateLimit({ windowMs: 60000, max: 5 }), async (req, re
   }
 });
 
-// Verify OTP - Single use, rate limited, issues short-lived reset authorization token
 app.post('/api/verify-otp', rateLimit({ windowMs: 60000, max: 10 }), async (req, res) => {
   const { email, otp } = req.body;
   const emailErr = validateEmail(email);
@@ -228,14 +264,13 @@ app.post('/api/verify-otp', rateLimit({ windowMs: 60000, max: 10 }), async (req,
     res.json({
       success: true,
       message: 'OTP verified successfully.',
-      resetToken // Single-use, short-lived reset authorization
+      resetToken
     });
   } catch (err) {
     res.status(err.status || 400).json({ error: err.message });
   }
 });
 
-// Complete Password Reset using short-lived resetToken
 app.post('/api/reset-password', rateLimit({ windowMs: 60000, max: 5 }), (req, res) => {
   const { resetToken, newPassword } = req.body;
   if (!resetToken || typeof resetToken !== 'string') {
@@ -246,7 +281,6 @@ app.post('/api/reset-password', rateLimit({ windowMs: 60000, max: 5 }), (req, re
 
   try {
     const email = consumeResetToken(resetToken);
-    // User password reset completed securely
     res.json({ success: true, message: `Password reset successfully for ${email}.` });
   } catch (err) {
     res.status(err.status || 400).json({ error: err.message });
@@ -255,126 +289,218 @@ app.post('/api/reset-password', rateLimit({ windowMs: 60000, max: 5 }), (req, re
 
 // --- EXAMINATION CENTER ENDPOINTS ---
 
-app.get('/api/active-center', (req, res) => {
-  res.json({ activeCenterId });
+app.get('/api/centers', async (req, res, next) => {
+  try {
+    const centers = await examRepository.listCenters();
+    res.json(centers);
+  } catch (err) {
+    next(err);
+  }
 });
 
-// Active center changes require Admin or Invigilator role
-app.post('/api/active-center', authenticate, authorize('admin', 'invigilator'), (req, res) => {
-  const { centerId } = req.body;
-  if (centerId === undefined || isNaN(parseInt(centerId))) {
-    return res.status(400).json({ error: 'Valid numeric centerId is required' });
+app.get('/api/active-center', async (req, res, next) => {
+  try {
+    const activeCenterId = await examRepository.getActiveCenterId();
+    res.json({ activeCenterId });
+  } catch (err) {
+    next(err);
   }
-  activeCenterId = parseInt(centerId);
-  io.emit('active_center_changed', activeCenterId);
-  res.json({ success: true, activeCenterId });
+});
+
+app.post('/api/active-center', authenticate, authorize('admin', 'invigilator'), async (req, res, next) => {
+  try {
+    const { centerId } = req.body;
+    const parsed = parseInt(centerId, 10);
+    if (centerId === undefined || Number.isNaN(parsed)) {
+      return res.status(400).json({ error: 'Valid numeric centerId is required' });
+    }
+    const activeCenterId = await examRepository.setActiveCenterId(parsed);
+
+    await auditRepository.logAction({
+      actorId: req.user.id,
+      action: 'center.activated',
+      resourceType: 'examination_center',
+      resourceId: activeCenterId
+    });
+
+    io.emit('active_center_changed', activeCenterId);
+    res.json({ success: true, activeCenterId });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // --- STUDENT MANAGEMENT ENDPOINTS ---
 
-app.get('/api/students', (req, res) => {
-  res.json(students);
+app.get('/api/students', async (req, res, next) => {
+  try {
+    const students = await studentRepository.listStudents();
+    res.json(students);
+  } catch (err) {
+    next(err);
+  }
 });
 
-// Register student - Privileged (Admin, Invigilator)
-app.post('/api/students', authenticate, authorize('admin', 'invigilator'), (req, res) => {
-  const validationError = validateStudentPayload(req.body, false);
-  if (validationError) {
-    return res.status(400).json({ error: validationError });
-  }
-
-  const { name, roll, seat } = req.body;
-
-  const newStudent = {
-    id: nextId++,
-    name: name.trim(),
-    roll: roll.trim().toUpperCase(),
-    seat: seat.trim().toUpperCase(),
-    centerId: activeCenterId,
-    status: 'pending',
-    match: Math.floor(Math.random() * 20) + 80
-  };
-
-  students.push(newStudent);
-  io.emit('student_added', newStudent);
-  res.status(201).json(newStudent);
-});
-
-// Update student status - Privileged (Admin, Invigilator)
-app.put('/api/students/:id/status', authenticate, authorize('admin', 'invigilator'), (req, res) => {
-  const id = parseInt(req.params.id);
-  const { status } = req.body;
-  const validStatuses = ['pending', 'verified', 'flagged'];
-  if (!validStatuses.includes(status)) {
-    return res.status(400).json({ error: `Status must be one of: ${validStatuses.join(', ')}` });
-  }
-
-  const student = students.find(s => s.id === id);
-  if (!student) {
-    return res.status(404).json({ error: 'Student not found' });
-  }
-
-  student.status = status;
-  io.emit('student_updated', student);
-  res.json(student);
-});
-
-// Update student fields with strict field stripping - Privileged (Admin, Invigilator)
-app.put('/api/students/:id', authenticate, authorize('admin', 'invigilator'), (req, res) => {
-  const id = parseInt(req.params.id);
-  const studentIndex = students.findIndex(s => s.id === id);
-  if (studentIndex === -1) {
-    return res.status(404).json({ error: 'Student not found' });
-  }
-
-  const validationError = validateStudentPayload(req.body, true);
-  if (validationError) {
-    return res.status(400).json({ error: validationError });
-  }
-
-  // Update only authorized fields
-  const allowed = ['name', 'roll', 'seat', 'status', 'referenceDescriptor'];
-  for (const key of allowed) {
-    if (req.body[key] !== undefined) {
-      students[studentIndex][key] = req.body[key];
+app.post('/api/students', authenticate, authorize('admin', 'invigilator'), async (req, res, next) => {
+  try {
+    const validationError = validateStudentPayload(req.body, false);
+    if (validationError) {
+      return res.status(400).json({ error: validationError });
     }
-  }
 
-  io.emit('student_updated', students[studentIndex]);
-  res.json(students[studentIndex]);
+    const { name, roll, seat } = req.body;
+    const activeCenterId = await examRepository.getActiveCenterId();
+    const matchScore = Math.floor(Math.random() * 20) + 80;
+
+    const newStudent = await studentRepository.createStudent({
+      name,
+      roll,
+      seat,
+      centerId: activeCenterId,
+      matchScore
+    });
+
+    await auditRepository.logAction({
+      actorId: req.user.id,
+      action: 'student.created',
+      resourceType: 'center_student',
+      resourceId: newStudent.id,
+      metadata: { roll: newStudent.roll, centerId: activeCenterId }
+    });
+
+    io.emit('student_added', newStudent);
+    res.status(201).json(newStudent);
+  } catch (err) {
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'A student with this roll number already exists.' });
+    }
+    next(err);
+  }
 });
 
-// Delete student - Privileged (Admin, Invigilator)
-app.delete('/api/students/:id', authenticate, authorize('admin', 'invigilator'), (req, res) => {
-  const id = parseInt(req.params.id);
-  const index = students.findIndex(s => s.id === id);
-  if (index === -1) {
-    return res.status(404).json({ error: 'Student not found' });
+app.put('/api/students/:id/status', authenticate, authorize('admin', 'invigilator'), async (req, res, next) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (Number.isNaN(id)) return res.status(400).json({ error: 'Invalid student ID' });
+
+    const { status } = req.body;
+    const validStatuses = ['pending', 'verified', 'flagged'];
+    if (!validStatuses.includes(status)) {
+      return res.status(400).json({ error: `Status must be one of: ${validStatuses.join(', ')}` });
+    }
+
+    const student = await studentRepository.updateStudentStatus(id, status);
+    if (!student) {
+      return res.status(404).json({ error: 'Student not found' });
+    }
+
+    await auditRepository.logAction({
+      actorId: req.user.id,
+      action: 'student.status_updated',
+      resourceType: 'center_student',
+      resourceId: id,
+      metadata: { status }
+    });
+
+    io.emit('student_updated', student);
+    res.json(student);
+  } catch (err) {
+    next(err);
   }
-  const deletedStudent = students.splice(index, 1)[0];
-  io.emit('student_deleted', deletedStudent);
-  res.json({ success: true, deletedStudent });
 });
 
-// Cheating / Proctoring violation report - Rate limited
-app.post('/api/cheat', rateLimit({ windowMs: 60000, max: 30 }), (req, res) => {
-  const { name, message } = req.body;
-  const nameVal = typeof name === 'string' ? name.trim() : 'Unknown Student';
-  const msgVal = typeof message === 'string' ? message.trim() : 'Suspicious activity detected';
+app.put('/api/students/:id', authenticate, authorize('admin', 'invigilator'), async (req, res, next) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (Number.isNaN(id)) return res.status(400).json({ error: 'Invalid student ID' });
 
-  const student = students.find(s => s.name.toLowerCase() === nameVal.toLowerCase());
-  const roll = student ? student.roll : 'Unassigned';
+    const validationError = validateStudentPayload(req.body, true);
+    if (validationError) {
+      return res.status(400).json({ error: validationError });
+    }
 
-  const alertData = {
-    id: Date.now(),
-    roll: roll,
-    name: nameVal,
-    message: msgVal.slice(0, 500),
-    timestamp: new Date().toISOString()
-  };
+    const updated = await studentRepository.updateStudent(id, req.body);
+    if (!updated) {
+      return res.status(404).json({ error: 'Student not found' });
+    }
 
-  io.emit('cheating_attempt', alertData);
-  res.json({ success: true });
+    await auditRepository.logAction({
+      actorId: req.user.id,
+      action: 'student.updated',
+      resourceType: 'center_student',
+      resourceId: id
+    });
+
+    io.emit('student_updated', updated);
+    res.json(updated);
+  } catch (err) {
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'A student with this roll number already exists.' });
+    }
+    next(err);
+  }
+});
+
+app.delete('/api/students/:id', authenticate, authorize('admin', 'invigilator'), async (req, res, next) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (Number.isNaN(id)) return res.status(400).json({ error: 'Invalid student ID' });
+
+    const deletedStudent = await studentRepository.deleteStudent(id);
+    if (!deletedStudent) {
+      return res.status(404).json({ error: 'Student not found' });
+    }
+
+    await auditRepository.logAction({
+      actorId: req.user.id,
+      action: 'student.deleted',
+      resourceType: 'center_student',
+      resourceId: id
+    });
+
+    io.emit('student_deleted', deletedStudent);
+    res.json({ success: true, deletedStudent });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- PROCTORING INCIDENTS ---
+
+app.get('/api/incidents', authenticate, authorize('admin', 'invigilator'), async (req, res, next) => {
+  try {
+    const incidents = await incidentRepository.listIncidents(100);
+    res.json(incidents);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/cheat', rateLimit({ windowMs: 60000, max: 30 }), async (req, res, next) => {
+  try {
+    const { name, message, incidentType, severity } = req.body;
+    const nameVal = typeof name === 'string' && name.trim() ? name.trim() : 'Unknown Student';
+    const msgVal = typeof message === 'string' && message.trim() ? message.trim().slice(0, 500) : 'Suspicious activity detected';
+    const validSeverities = ['low', 'medium', 'high', 'critical'];
+    const sevVal = validSeverities.includes(severity) ? severity : 'medium';
+
+    const student = await studentRepository.findByNameInsensitive(nameVal);
+    const roll = student ? student.roll : 'Unassigned';
+
+    const incident = await incidentRepository.createIncident({
+      centerStudentId: student ? student.id : null,
+      studentName: nameVal,
+      rollNumber: roll,
+      incidentType: typeof incidentType === 'string' ? incidentType.slice(0, 64) : 'proctoring_alert',
+      severity: sevVal,
+      description: msgVal
+    });
+
+    io.emit('cheating_attempt', incident);
+    res.json({ success: true, incident });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Centralized error handler to prevent stack trace leaks
@@ -388,14 +514,14 @@ app.use((err, req, res, next) => {
 
 // Socket.io connection handling
 io.on('connection', (socket) => {
-  socket.on('disconnect', () => {});
+  socket.on('disconnect', () => { });
 });
 
-const PORT = parseInt(process.env.PORT) || 5000;
+const PORT = parseInt(process.env.PORT, 10) || 5000;
 if (process.env.NODE_ENV !== 'test') {
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`SAMADHAN X Backend Server running on port ${PORT}`);
   });
 }
 
-module.exports = { app, server, students, usersDb };
+module.exports = { app, server };
