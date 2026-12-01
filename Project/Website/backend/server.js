@@ -893,22 +893,27 @@ app.patch('/api/incidents/:id/review', authenticate, authorize('admin', 'invigil
 
 app.post('/api/cheat', rateLimit({ windowMs: 60000, max: 30 }), async (req, res, next) => {
   try {
-    const { name, message, incidentType, severity } = req.body;
+    const { name, message, incidentType, severity, attemptId, evidenceMetadata } = req.body;
     const nameVal = typeof name === 'string' && name.trim() ? name.trim() : 'Unknown Student';
     const msgVal = typeof message === 'string' && message.trim() ? message.trim().slice(0, 500) : 'Suspicious activity detected';
     const validSeverities = ['low', 'medium', 'high', 'critical'];
     const sevVal = validSeverities.includes(severity) ? severity : 'medium';
+    const safeMetadata = (evidenceMetadata && typeof evidenceMetadata === 'object' && !Array.isArray(evidenceMetadata))
+      ? evidenceMetadata
+      : {};
 
     const student = await studentRepository.findByNameInsensitive(nameVal);
     const roll = student ? student.roll : 'Unassigned';
 
     const incident = await incidentRepository.createIncident({
+      attemptId: attemptId ? parseInt(attemptId, 10) : null,
       centerStudentId: student ? student.id : null,
       studentName: nameVal,
       rollNumber: roll,
       incidentType: typeof incidentType === 'string' ? incidentType.slice(0, 64) : 'proctoring_alert',
       severity: sevVal,
-      description: msgVal
+      description: msgVal,
+      evidenceMetadata: safeMetadata
     });
 
     io.to('staff:global').emit('cheating_attempt', incident);

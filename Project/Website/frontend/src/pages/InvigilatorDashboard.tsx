@@ -23,7 +23,10 @@ interface CheatingAlert {
   name: string;
   message: string;
   timestamp: number | string;
+  incidentType?: string;
+  severity?: string;
   reviewStatus?: string;
+  resolutionNotes?: string;
 }
 
 const STATIC_CENTERS = [
@@ -305,7 +308,19 @@ export default function InvigilatorDashboard() {
                 className="bg-red-50 dark:bg-red-900/10 border border-red-200 dark:border-red-900/50 p-4 rounded-xl flex items-start justify-between shadow-sm"
               >
                 <div>
-                  <p className="font-semibold text-red-800 dark:text-red-300 text-sm mb-1">Roll: {alert.roll} ({alert.name})</p>
+                  <div className="flex items-center gap-2 mb-1">
+                    <p className="font-semibold text-red-800 dark:text-red-300 text-sm">Roll: {alert.roll} ({alert.name})</p>
+                    {alert.severity && (
+                      <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-red-200 dark:bg-red-900/50 text-red-800 dark:text-red-200">
+                        {alert.severity}
+                      </span>
+                    )}
+                    {alert.incidentType && (
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                        {alert.incidentType}
+                      </span>
+                    )}
+                  </div>
                   <p className="text-red-600 dark:text-red-400 text-sm">{alert.message}</p>
                 </div>
                 <div className="flex items-center space-x-2">

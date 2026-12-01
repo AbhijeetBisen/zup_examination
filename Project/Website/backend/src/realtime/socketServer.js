@@ -155,7 +155,7 @@ function setupSocketServer(io) {
     // Persist proctoring incident BEFORE broadcasting to authorized staff rooms
     socket.on('submit_proctoring_incident', async (payload = {}, ack) => {
       try {
-        const { examId, attemptId, incidentType, severity, description, eventId } = payload;
+        const { examId, attemptId, incidentType, severity, description, eventId, evidenceMetadata } = payload;
         if (!description || typeof description !== 'string') {
           if (ack) ack({ ok: false, error: 'description is required' });
           return;
@@ -168,6 +168,9 @@ function setupSocketServer(io) {
 
         const validSeverities = ['low', 'medium', 'high', 'critical'];
         const sev = validSeverities.includes(severity) ? severity : 'medium';
+        const safeMetadata = (evidenceMetadata && typeof evidenceMetadata === 'object' && !Array.isArray(evidenceMetadata))
+          ? evidenceMetadata
+          : {};
 
         const incident = await incidentRepository.createIncident({
           attemptId: attemptId ? parseInt(attemptId, 10) : null,
@@ -175,7 +178,8 @@ function setupSocketServer(io) {
           rollNumber: user.email,
           incidentType: typeof incidentType === 'string' ? incidentType.slice(0, 64) : 'proctoring_alert',
           severity: sev,
-          description: description.trim().slice(0, 500)
+          description: description.trim().slice(0, 500),
+          evidenceMetadata: safeMetadata
         });
 
         const parsedExamId = parseInt(examId, 10);

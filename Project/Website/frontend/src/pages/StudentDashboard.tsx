@@ -162,6 +162,8 @@ export default function StudentDashboard() {
   }, [showProctoring]);
   const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
   const [examTerminated, setExamTerminated] = useState(false);
+  const [terminationReason, setTerminationReason] = useState<string | null>(null);
+  const [cameraDisconnected, setCameraDisconnected] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [show360Toast, setShow360Toast] = useState(false);
@@ -325,72 +327,68 @@ export default function StudentDashboard() {
   const [currentQuestion, setCurrentQuestion] = useState(0);
   const [answers, setAnswers] = useState<Record<number, string>>({});
 
+  const reportProctoringIncident = useCallback((
+    incidentType: string,
+    severity: 'low' | 'medium' | 'high' | 'critical',
+    message: string,
+    evidenceMetadata: Record<string, unknown> = {}
+  ) => {
+    const email = localStorage.getItem('auth_email') || '';
+    const name = localStorage.getItem('auth_name') || (email ? email.split('@')[0] : 'Unknown Student');
+
+    fetch(`${BACKEND_URL}/api/cheat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name,
+        message,
+        incidentType,
+        severity,
+        attemptId: activeAttemptId,
+        evidenceMetadata: {
+          ...evidenceMetadata,
+          reportedAt: new Date().toISOString()
+        }
+      })
+    }).catch(err => console.error('Failed to report proctoring incident:', err));
+  }, [activeAttemptId]);
+
   const terminateExam = useCallback((reason: string = "You violated the strict full-screen policy.") => {
     if (mediaStream) {
       mediaStream.getTracks().forEach(track => track.stop());
       setMediaStream(null);
     }
     setExamTerminated(true);
+    setTerminationReason(reason);
     if (requestRef.current) cancelAnimationFrame(requestRef.current);
-    
-    // Notify invigilator via backend API
-    const email = localStorage.getItem('auth_email') || '';
-    const name = email ? email.split('@')[0] : 'Unknown Student';
-    const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || (window.location.hostname === 'localhost' ? 'http://127.0.0.1:5000' : `${window.location.protocol}//${window.location.hostname}:5000`);
-    
-    fetch(`${BACKEND_URL}/api/cheat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: name,
-        message: `Exam Terminated: ${reason}`
-      })
-    }).catch(err => console.error('Failed to report termination:', err));
 
-    setTimeout(() => {
-      try { window.close(); } catch(e) { console.error(e); }
-      document.body.innerHTML = `
-        <div style="background:#0f172a;color:#ef4444;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;font-family:sans-serif;text-align:center;padding:20px;">
-          <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom:20px"><circle cx="12" cy="12" r="10"></circle><line x1="15" y1="9" x2="9" y2="15"></line><line x1="9" y1="9" x2="15" y2="15"></line></svg>
-          <h1 style="font-size:3rem;margin:0;font-weight:bold">EXAM TERMINATED</h1>
-          <p style="font-size:1.5rem;color:#94a3b8;margin-top:10px">${reason}</p>
-          <p style="font-size:1rem;color:#64748b;margin-top:20px">Your camera access has been revoked. Please close this window and contact your invigilator.</p>
-        </div>
-      `;
-    }, 100);
-  }, [mediaStream]);
+    reportProctoringIncident('exam_terminated', 'critical', `Exam Terminated: ${reason}`, { reason });
+  }, [mediaStream, reportProctoringIncident]);
 
-  const handleViolation = useCallback(() => {
-    if (violationCooldown.current) return;
-    
-    setProctorMessage("Warning: Please look at the screen!");
+  const handleViolation = useCallback((incidentType: string = 'looking_away', detail: string = 'User looking away from screen.') => {
+    if (violationCooldown.current || examTerminated) return;
+
+    setProctorMessage(`Warning: ${detail}`);
+    violationCooldown.current = true;
+    setTimeout(() => { violationCooldown.current = false; }, 5000);
+
     setWarnings(prev => {
       const newWarnings = prev + 1;
-      
-      // Notify invigilator via backend API
-      const email = localStorage.getItem('auth_email') || '';
-      const name = email ? email.split('@')[0] : 'Unknown Student';
-      const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || (window.location.hostname === 'localhost' ? 'http://127.0.0.1:5000' : `${window.location.protocol}//${window.location.hostname}:5000`);
-      
-      fetch(`${BACKEND_URL}/api/cheat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: name,
-          message: newWarnings >= 2 ? "Exam terminated by AI: User caught looking away multiple times." : "AI Warning: User looking away from screen."
-        })
-      }).catch(err => console.error('Failed to report cheating:', err));
+      const severity = newWarnings >= 2 ? 'high' : 'medium';
 
-      if (newWarnings === 1) {
-        alert("WARNING: Please look at the screen and ensure your face is visible. Next violation will terminate your exam.");
-        violationCooldown.current = true;
-        setTimeout(() => { violationCooldown.current = false; }, 5000); // 5 sec cooldown
-      } else if (newWarnings >= 2) {
-        terminateExam("You have been caught looking away from the screen multiple times.");
+      reportProctoringIncident(
+        incidentType,
+        severity,
+        newWarnings >= 2 ? `Multiple proctoring warnings (${newWarnings}): ${detail}` : `Proctoring Warning: ${detail}`,
+        { warningCount: newWarnings, incidentType }
+      );
+
+      if (newWarnings >= 3) {
+        terminateExam(`Repeated proctoring violations (${detail}).`);
       }
       return newWarnings;
     });
-  }, [terminateExam]);
+  }, [examTerminated, reportProctoringIncident, terminateExam]);
 
   useEffect(() => {
     if (examStarted && currentQuestion !== prevQuestion.current) {
@@ -437,7 +435,7 @@ export default function StudentDashboard() {
           const results = landmarkerRef.current.detectForVideo(videoRef.current, performance.now());
           
           if (results.faceLandmarks && results.faceLandmarks.length > 1) {
-            terminateExam("Multiple faces detected in the camera frame. Unauthorized assistance is strictly prohibited.");
+            handleViolation('multiple_faces', `Multiple faces detected (${results.faceLandmarks.length} faces in frame).`);
             return;
           }
 
@@ -468,7 +466,7 @@ export default function StudentDashboard() {
             }
 
             if (isLookingAway || headTurned) {
-              handleViolation();
+              handleViolation('looking_away', 'Student looking away from screen.');
             } else {
               if (!violationCooldown.current) {
                 setProctorMessage("Face Verified");
@@ -476,7 +474,7 @@ export default function StudentDashboard() {
             }
           } else {
             // No face detected
-            handleViolation();
+            handleViolation('no_face_detected', 'No face detected in camera frame.');
           }
         }
       }
@@ -499,15 +497,41 @@ export default function StudentDashboard() {
   }, [examStarted, mediaStream, examTerminated, handleViolation]);
 
   useEffect(() => {
+    if (!examStarted || examTerminated) return;
+
     const handleFullscreenChange = () => {
-      if (!document.fullscreenElement && examStarted && !examTerminated) {
-        terminateExam();
+      if (!document.fullscreenElement) {
+        handleViolation('fullscreen_exit', 'Exited fullscreen mode during examination.');
       }
     };
-    
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        handleViolation('tab_switch', 'Switched browser tab or minimized window.');
+      }
+    };
+    const handleWindowBlur = () => {
+      handleViolation('window_blur', 'Examination window lost focus.');
+    };
+
     document.addEventListener('fullscreenchange', handleFullscreenChange);
-    return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
-  }, [examStarted, mediaStream, examTerminated, terminateExam]);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('blur', handleWindowBlur);
+
+    // Monitor camera track health
+    const videoTrack = mediaStream?.getVideoTracks()?.[0];
+    if (videoTrack) {
+      videoTrack.onended = () => {
+        setCameraDisconnected(true);
+        reportProctoringIncident('camera_disconnected', 'high', 'Camera stream disconnected during examination.');
+      };
+    }
+
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [examStarted, examTerminated, mediaStream, handleViolation, reportProctoringIncident]);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -613,8 +637,41 @@ export default function StudentDashboard() {
     }, 1000);
   };
 
+  if (examTerminated && terminationReason) {
+    return (
+      <div className="min-h-[70vh] flex flex-col items-center justify-center text-center p-8 bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/50 rounded-2xl shadow-sm">
+        <AlertTriangle size={56} className="text-red-500 mb-4" />
+        <h1 className="text-3xl font-bold text-red-600 dark:text-red-400 mb-2">Examination Session Terminated</h1>
+        <p className="text-slate-600 dark:text-slate-300 max-w-lg mb-4">{terminationReason}</p>
+        <p className="text-xs text-slate-500">This incident has been logged for invigilator review.</p>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-8 animate-fade-in">
+      {cameraDisconnected && examStarted && (
+        <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-300 dark:border-amber-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3 text-amber-800 dark:text-amber-200 text-sm font-medium">
+            <AlertTriangle size={20} className="text-amber-600" />
+            <span>Camera stream disconnected. Please reconnect your webcam to continue proctored examination.</span>
+          </div>
+          <button
+            onClick={async () => {
+              try {
+                const newStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+                setMediaStream(newStream);
+                setCameraDisconnected(false);
+              } catch {
+                alert('Unable to reconnect camera. Check browser permissions.');
+              }
+            }}
+            className="px-4 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-md text-xs font-semibold"
+          >
+            Reconnect Camera
+          </button>
+        </div>
+      )}
       <header className="mb-8 flex justify-between items-start flex-wrap gap-4 relative z-50">
         <div>
           <h1 className="text-3xl font-bold mb-2">{examStarted ? 'Examination in Progress' : 'Student Dashboard'}</h1>

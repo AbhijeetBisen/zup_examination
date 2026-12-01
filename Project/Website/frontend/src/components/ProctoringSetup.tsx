@@ -19,6 +19,9 @@ export default function ProctoringSetup({ onComplete, onClose }: { onComplete: (
   const [scanStatus, setScanStatus] = useState('Models Loading...');
   const [isScanning, setIsScanning] = useState(false);
   const [scanProgress, setScanProgress] = useState(0);
+  const [mediaError, setMediaError] = useState('');
+  const [envError, setEnvError] = useState('');
+  const [privacyAccepted, setPrivacyAccepted] = useState(false);
 
   useEffect(() => {
     sessionStorage.setItem('proctoring_step', step.toString());
@@ -41,17 +44,30 @@ export default function ProctoringSetup({ onComplete, onClose }: { onComplete: (
 
   // 1. Camera & Mic Access
   const requestMedia = async () => {
+    setMediaError('');
+    if (!privacyAccepted) {
+      setMediaError('Please review and acknowledge the privacy notice before enabling your camera and microphone.');
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setMediaError('Camera access is unavailable. Ensure you are using HTTPS or localhost in a supported browser.');
+      return;
+    }
     try {
       const mediaStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
       setStream(mediaStream);
       setPermissions(prev => ({ ...prev, camera: true, mic: true }));
       setStep(2);
-    } catch (err) {
-      console.error(err);
-      if (!navigator.mediaDevices) {
-        alert("Camera access is blocked. This usually happens if you are not using a secure connection (HTTPS) or localhost.");
+    } catch (err: unknown) {
+      const e = err as { name?: string; message?: string };
+      if (e.name === 'NotAllowedError' || e.name === 'PermissionDeniedError') {
+        setMediaError('Camera/Microphone permission was denied. Please allow access in your browser address bar settings and try again.');
+      } else if (e.name === 'NotFoundError' || e.name === 'DevicesNotFoundError') {
+        setMediaError('No camera or microphone was detected. Please connect a webcam and microphone to continue.');
+      } else if (e.name === 'NotReadableError') {
+        setMediaError('Your camera or microphone is currently in use by another application. Close other apps and retry.');
       } else {
-        alert("Camera and Microphone permissions are strictly required for the exam. Please allow them in your browser settings.");
+        setMediaError(`Unable to access camera/microphone: ${e.message || 'Unknown hardware error'}`);
       }
     }
   };
@@ -106,28 +122,30 @@ export default function ProctoringSetup({ onComplete, onClose }: { onComplete: (
 
   // 3. Screen & External Device Constraint
   const enforceEnvironment = async () => {
+    setEnvError('');
     try {
-      // Enforce Fullscreen to prevent taskbar/casting access easily
-      if (document.documentElement.requestFullscreen) {
+      if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
         await document.documentElement.requestFullscreen();
       }
       
-      // Chrome-specific: Check for multiple screens (Requires Window Placement permission)
+      // Chromium-specific: Check for multiple screens (Window Placement API)
       if ('getScreenDetails' in window) {
-        // @ts-expect-error Screen Details API is not standard across all browsers
-        const screenDetails = await window.getScreenDetails();
-        if (screenDetails.screens.length > 1) {
-          alert("SECURITY WARNING: Multiple displays detected. Please disconnect external monitors/HDMI to proceed.");
-          return; // Block them
+        try {
+          // @ts-expect-error Screen Details API is not standard across all browsers
+          const screenDetails = await window.getScreenDetails();
+          if (screenDetails.screens.length > 1) {
+            setEnvError(`Multiple displays detected (${screenDetails.screens.length} screens). Please disconnect external monitors/HDMI before proceeding.`);
+            return;
+          }
+        } catch {
+          // Window Placement permission denied or unsupported in this context; continue with fullscreen active
         }
       }
       
       setPermissions(prev => ({ ...prev, screen: true }));
       setStep(3);
-    } catch (err) {
-      console.log("Fullscreen or Screen Details API failed/denied.", err);
-      // Fallback allowed for demo purposes
-      setStep(3);
+    } catch {
+      setEnvError('Fullscreen mode is required to start the examination. Please allow fullscreen when prompted and click Retry.');
     }
   };
 
@@ -299,7 +317,21 @@ export default function ProctoringSetup({ onComplete, onClose }: { onComplete: (
                 <Mic size={28} />
               </div>
               <h3 className="text-lg font-semibold text-slate-900 dark:text-white mb-2">Camera & Microphone</h3>
-              <p className="text-slate-600 dark:text-slate-400 text-sm mb-6 max-w-md mx-auto">SAMADHAN X requires access to your camera and microphone to use AI Facial Tracking and Audio Anomaly Detection.</p>
+              <p className="text-slate-600 dark:text-slate-400 text-sm mb-4 max-w-md mx-auto">SAMADHAN X requires camera and microphone access for identity verification and proctoring risk detection.</p>
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 text-left text-xs text-slate-600 dark:text-slate-400 max-w-md mx-auto mb-4 space-y-1.5">
+                <p className="font-semibold text-slate-800 dark:text-slate-200">Privacy & Data Minimization Notice:</p>
+                <p>• Video is processed locally in your browser; raw video is never uploaded or stored.</p>
+                <p>• Only numeric verification descriptors and structured incident metadata are retained for invigilator review.</p>
+                <label className="flex items-center gap-2 pt-1.5 font-medium text-slate-800 dark:text-slate-200 cursor-pointer">
+                  <input type="checkbox" checked={privacyAccepted} onChange={(e) => setPrivacyAccepted(e.target.checked)} className="rounded" />
+                  I understand and consent to proctoring verification.
+                </label>
+              </div>
+              {mediaError && (
+                <div className="mb-4 p-3 rounded-lg bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 text-xs max-w-md mx-auto text-left">
+                  {mediaError}
+                </div>
+              )}
               <button onClick={requestMedia} className="btn-primary w-full max-w-xs mx-auto py-2.5">Grant Permissions</button>
             </div>
           )}
@@ -317,6 +349,11 @@ export default function ProctoringSetup({ onComplete, onClose }: { onComplete: (
                   <li className="flex items-start"><span className="text-red-500 mr-2 mt-0.5 font-bold">•</span> Full-Screen mode will be enforced to lock you into the ecosystem.</li>
                 </ul>
               </div>
+              {envError && (
+                <div className="mb-4 p-3 rounded-lg bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 text-xs max-w-md mx-auto text-left">
+                  {envError}
+                </div>
+              )}
               <div className="flex gap-4 justify-center max-w-md mx-auto">
                 <button type="button" onClick={() => setStep(1)} className="flex-1 py-2.5 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 rounded-lg font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">Back</button>
                 <button type="button" onClick={enforceEnvironment} className="flex-2 py-2.5 bg-yellow-500 hover:bg-yellow-600 text-white rounded-lg font-semibold transition-colors shadow-sm px-6">Acknowledge & Enforce</button>
