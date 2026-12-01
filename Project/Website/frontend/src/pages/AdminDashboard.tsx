@@ -150,7 +150,11 @@ export default function AdminDashboard() {
         addLog('Failed to fetch initial database from backend. Server offline.', 'error');
       });
 
-    const socket = io(BACKEND_URL);
+    const token = localStorage.getItem('auth_token');
+    const socket = io(BACKEND_URL, {
+      auth: { token },
+      reconnection: true
+    });
 
     socket.on('connect', () => {
       setConnected(true);
@@ -284,7 +288,7 @@ export default function AdminDashboard() {
     fetchExaminations();
     apiRequest('/api/incidents')
       .then((data) => { if (Array.isArray(data)) setCheatingAlerts(data.slice(0, 10)); })
-      .catch(() => {});
+      .catch(() => { });
   }, [fetchExaminations]);
 
   const handleCreateExam = async (e: React.FormEvent) => {

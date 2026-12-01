@@ -13,6 +13,7 @@ const attemptRepository = require('./src/repositories/attemptRepository');
 const userRepository = require('./src/repositories/userRepository');
 const incidentRepository = require('./src/repositories/incidentRepository');
 const auditRepository = require('./src/repositories/auditRepository');
+const { setupSocketServer } = require('./src/realtime/socketServer');
 
 const {
   getOrCreateUser,
@@ -303,8 +304,8 @@ app.patch('/api/examinations/:id/status', authenticate, authorize('admin'), asyn
       metadata: { from: exam.status, to: status }
     });
 
-    if (status === 'active') io.emit('exam_started', updated);
-    if (status === 'completed') io.emit('exam_ended', updated);
+    if (status === 'active') io.to(`exam:${examId}`).to('staff:global').emit('exam_started', updated);
+    if (status === 'completed') io.to(`exam:${examId}`).to('staff:global').emit('exam_ended', updated);
 
     res.json(updated);
   } catch (err) {
@@ -910,7 +911,8 @@ app.post('/api/cheat', rateLimit({ windowMs: 60000, max: 30 }), async (req, res,
       description: msgVal
     });
 
-    io.emit('cheating_attempt', incident);
+    io.to('staff:global').emit('cheating_attempt', incident);
+    io.to('staff:global').emit('proctoring_incident_created', incident);
     res.json({ success: true, incident });
   } catch (err) {
     next(err);
@@ -926,10 +928,8 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: message });
 });
 
-// Socket.io connection handling
-io.on('connection', (socket) => {
-  socket.on('disconnect', () => {});
-});
+// Configure authenticated Socket.IO server and room authorization
+setupSocketServer(io);
 
 const PORT = parseInt(process.env.PORT, 10) || 5000;
 if (process.env.NODE_ENV !== 'test') {

@@ -107,16 +107,20 @@ export default function InvigilatorDashboard() {
           setCheatingAlerts(data.slice(0, 10));
         }
       })
-      .catch(() => {});
+      .catch(() => { });
 
-    const socket = io(BACKEND_URL);
+    const token = localStorage.getItem('auth_token');
+    const socket = io(BACKEND_URL, {
+      auth: { token },
+      reconnection: true
+    });
 
     socket.on('active_center_changed', (centerId: number) => {
       setActiveCenterId(centerId);
     });
 
     socket.on('student_added', (student: Student) => {
-      setStudents(prev => [...prev, student]);
+      setStudents(prev => prev.some(s => s.id === student.id) ? prev : [...prev, student]);
     });
 
     socket.on('student_updated', (updatedStudent: Student) => {
@@ -124,8 +128,10 @@ export default function InvigilatorDashboard() {
     });
 
     socket.on('cheating_attempt', (alert: CheatingAlert) => {
-      setCheatingAlerts(prev => [alert, ...prev].slice(0, 5)); // Keep latest 5 alerts
-      // Automatically flag the student if they exist
+      setCheatingAlerts(prev => {
+        if (prev.some(a => a.id === alert.id)) return prev;
+        return [alert, ...prev].slice(0, 10);
+      });
       setStudents(prev => prev.map(s => s.roll === alert.roll ? { ...s, status: 'flagged' } : s));
     });
 

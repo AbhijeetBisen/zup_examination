@@ -183,6 +183,7 @@ export default function StudentDashboard() {
   const [activeAttemptId, setActiveAttemptId] = useState<number | null>(null);
   const [attemptExpiresAt, setAttemptExpiresAt] = useState<number | null>(null);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [socketConnected, setSocketConnected] = useState(false);
   const [submissionReceipt, setSubmissionReceipt] = useState<{
     id: number; status: string; score: number; maxScore: number; submittedAt: string;
   } | null>(null);
@@ -205,15 +206,39 @@ export default function StudentDashboard() {
       })
       .catch(console.error);
 
-    const socket = io(BACKEND_URL);
+    const token = localStorage.getItem('auth_token');
+    const socket = io(BACKEND_URL, {
+      auth: { token },
+      reconnection: true,
+      reconnectionAttempts: 10
+    });
+
+    socket.on('connect', () => {
+      setSocketConnected(true);
+      if (selectedExamId) {
+        socket.emit('join_exam_session', { examId: selectedExamId });
+      }
+    });
+
+    socket.on('disconnect', () => {
+      setSocketConnected(false);
+    });
+
     socket.on('exam_broadcasted', (state: any) => {
       setExamState(state);
     });
 
+    socket.on('exam_ended', () => {
+      setAttemptExpiresAt(Date.now());
+    });
+
     return () => {
+      if (selectedExamId) {
+        socket.emit('leave_exam_session', { examId: selectedExamId });
+      }
       socket.disconnect();
     };
-  }, [BACKEND_URL]);
+  }, [selectedExamId]);
 
   useEffect(() => {
     const targetEndTime = attemptExpiresAt || (examState.isStarted && examState.startTime ? examState.startTime + examState.durationMs : null);
@@ -608,6 +633,10 @@ export default function StudentDashboard() {
               <div className="px-4 py-2 bg-red-50 text-red-700 border border-red-200 dark:bg-red-900/20 dark:border-red-800/30 dark:text-red-400 rounded-lg font-medium flex items-center shadow-sm">
                 <span className="w-2 h-2 rounded-full bg-red-500 mr-2 animate-pulse"></span>
                 Live Monitored
+              </div>
+              <div className={`px-3 py-2 rounded-lg text-xs font-semibold flex items-center border ${socketConnected ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-900/20 dark:text-emerald-400 dark:border-emerald-800/30' : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-900/20 dark:text-amber-400'}`}>
+                <span className={`w-2 h-2 rounded-full mr-2 ${socketConnected ? 'bg-emerald-500' : 'bg-amber-500 animate-pulse'}`}></span>
+                {socketConnected ? 'Connected' : 'Reconnecting...'}
               </div>
               <button onClick={async () => {
                  if (window.confirm("Are you sure you want to submit your exam?")) {
