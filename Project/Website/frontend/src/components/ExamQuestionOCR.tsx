@@ -67,9 +67,9 @@ export default function ExamQuestionOCR() {
         body: JSON.stringify({ paperText: text })
       });
       alert('Exam successfully broadcasted to all students! Timer (3 Hours) has started.');
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      alert(err.message || 'Broadcast failed');
+      alert(err instanceof Error ? err.message : 'Broadcast failed');
     } finally {
       setBroadcasting(false);
     }

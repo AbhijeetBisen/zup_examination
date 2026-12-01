@@ -226,7 +226,7 @@ export default function StudentDashboard() {
       setSocketConnected(false);
     });
 
-    socket.on('exam_broadcasted', (state: any) => {
+    socket.on('exam_broadcasted', (state: { isStarted: boolean; startTime: number | null; durationMs: number; paperText: string | null }) => {
       setExamState(state);
     });
 
@@ -245,7 +245,6 @@ export default function StudentDashboard() {
   useEffect(() => {
     const targetEndTime = attemptExpiresAt || (examState.isStarted && examState.startTime ? examState.startTime + examState.durationMs : null);
     if (!targetEndTime) {
-       setTimeLeftStr("03:00:00");
        return;
     }
 
@@ -257,7 +256,8 @@ export default function StudentDashboard() {
         setTimeLeftStr("00:00:00");
         clearInterval(interval);
         if (examStarted && !examTerminated) {
-           terminateExam("Time's up! Your exam has been automatically submitted.");
+           setExamTerminated(true);
+           setTerminationReason("Time's up! Your exam has been automatically submitted.");
         }
       } else {
         const h = Math.floor(remainingMs / (1000 * 60 * 60));
@@ -1069,7 +1069,7 @@ export default function StudentDashboard() {
                         <UserCheck size={18} className="mr-2" />
                         Verification Successful
                       </span>
-                      <span className="text-xs font-bold text-emerald-600 dark:text-emerald-500 bg-emerald-100 dark:bg-emerald-900/40 px-2 py-0.5 rounded-md">Confidence: {(Math.random() * 5 + 94).toFixed(1)}%</span>
+                      <span className="text-xs font-bold text-emerald-600 dark:text-emerald-500 bg-emerald-100 dark:bg-emerald-900/40 px-2 py-0.5 rounded-md">Verified (OCR)</span>
                     </div>
                     <div className="text-sm text-slate-700 dark:text-slate-300 space-y-1.5">
                       <p><strong className="text-slate-900 dark:text-white">Name:</strong> {studentName}</p>

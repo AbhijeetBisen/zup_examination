@@ -3,7 +3,7 @@
  * Automatically attaches Authorization token and uses standard configured backend URL.
  */
 
-const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 
+const BACKEND_URL = import.meta.env.VITE_BACKEND_URL ||
   (typeof window !== 'undefined' && window.location.hostname === 'localhost' ? 'http://127.0.0.1:5000' : 'http://localhost:5000');
 
 function getAuthHeader(): Record<string, string> {
@@ -11,6 +11,7 @@ function getAuthHeader(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function apiRequest<T = any>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const url = endpoint.startsWith('http') ? endpoint : `${BACKEND_URL}${endpoint}`;
   const headers = {
@@ -20,9 +21,8 @@ export async function apiRequest<T = any>(endpoint: string, options: RequestInit
   };
 
   const response = await fetch(url, { ...options, headers });
-  
+
   if (response.status === 401) {
-    // If token expired or unauthorized, clean local token
     if (typeof window !== 'undefined') {
       localStorage.removeItem('auth_token');
     }
@@ -39,7 +39,7 @@ export async function apiRequest<T = any>(endpoint: string, options: RequestInit
     throw new Error(errorMsg);
   }
 
-  return response.json();
+  return response.json() as Promise<T>;
 }
 
 export { BACKEND_URL };

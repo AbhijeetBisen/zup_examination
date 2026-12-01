@@ -4,74 +4,20 @@ import { Users, CheckCircle, AlertCircle, Search, UserCheck, Plus, Trash2, Clock
 import { io } from 'socket.io-client';
 import CameraCaptureModal from '../components/CameraCaptureModal';
 import ExamQuestionOCR from '../components/ExamQuestionOCR';
-import { apiRequest } from '../services/apiService';
-
-interface Student {
-  id: number;
-  name: string;
-  roll: string;
-  status: string;
-  seat: string;
-  match: number | null;
-  referenceDescriptor?: number[];
-  centerId?: number;
-}
-
-interface CheatingAlert {
-  id: string | number;
-  roll: string;
-  name: string;
-  message: string;
-  timestamp: number | string;
-  incidentType?: string;
-  severity?: string;
-  reviewStatus?: string;
-  resolutionNotes?: string;
-}
-
-const STATIC_CENTERS = [
-  { id: 2, name: 'Mumbai Central - Block B', location: 'Mumbai', expected: 80, present: 45, verified: 40 },
-  { id: 3, name: 'Delhi Tech Arena - Hall 1', location: 'New Delhi', expected: 90, present: 62, verified: 58 },
-  { id: 4, name: 'Bangalore Cyberspace - Lab 3', location: 'Bengaluru', expected: 70, present: 31, verified: 28 },
-  { id: 5, name: 'Chennai Network Hub', location: 'Chennai', expected: 80, present: 42, verified: 39 },
-  { id: 6, name: 'Kolkata Exam Space - Block A', location: 'Kolkata', expected: 100, present: 54, verified: 50 },
-];
-
-const generateMockStudentsForCenter = (centerId: number) => {
-  const center = STATIC_CENTERS.find(c => c.id === centerId);
-  if (!center) return [];
-  const list: Student[] = [];
-  const code = center.location.substring(0, 3).toUpperCase();
-  const nameList = [
-    'Amit Sharma', 'Priya Patel', 'Rajesh Kumar', 'Sneha Reddy', 'Vikram Singh',
-    'Ananya Iyer', 'Sanjay Gupta', 'Deepika Rao', 'Arjun Mehta', 'Kriti Joshi',
-    'Rahul Verma', 'Neha Nair', 'Aditya Mishra', 'Ritu Choudhary', 'Gaurav Sen',
-    'Pooja Das', 'Sandeep Gill', 'Shreya Bose', 'Rohan Dixit', 'Tanvi Kapoor',
-    'Abhishek Roy', 'Meera Krishnan', 'Jatin Solanki', 'Divya Saxena', 'Varun Joshi',
-    'Nisha Prasad', 'Karan Khanna', 'Anjali Malhotra', 'Pranav Shah', 'Simran Kaur',
-    'Manish Tiwari', 'Kavita Sharma', 'Rishabh Pant', 'Isha Ambani', 'Hardik Pandya',
-    'Shikhar Dhawan', 'Rohit Sharma', 'Virat Kohli', 'Jasprit Bumrah', 'Kunal Pandya',
-    'Yuzvendra Chahal', 'Ravindra Jadeja', 'Ajinkya Rahane', 'Cheteshwar Pujara', 'Ishant Sharma',
-    'Mohammed Shami', 'Umesh Yadav', 'Bhuvneshwar Kumar', 'Shreyas Iyer', 'KL Rahul',
-    'Sanju Samson', 'Ishan Kishan', 'Suryakumar Yadav', 'Deepak Chahar'
-  ];
-  for (let i = 1; i <= center.present; i++) {
-    const isVerified = i <= center.verified;
-    const name = nameList[(i - 1) % nameList.length];
-    list.push({
-      id: centerId * 1000 + i,
-      name,
-      roll: `CS-2026-${code}-${String(i).padStart(3, '0')}`,
-      seat: `${String.fromCharCode(65 + (i % 6))}-${10 + (i % 20)}`,
-      status: isVerified ? 'verified' : 'pending',
-      match: isVerified ? Math.floor(Math.random() * 15) + 85 : null
-    });
-  }
-  return list;
-};
+import { apiRequest, BACKEND_URL } from '../services/apiService';
+import {
+  type Student,
+  type CheatingAlert,
+  STATIC_CENTERS,
+  generateMockStudentsForCenter
+} from '../utils/centerHelpers';
+import { EmptyState } from '../components/StateFeedback';
 
 export default function InvigilatorDashboard() {
   const [searchTerm, setSearchTerm] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'verified' | 'flagged'>('all');
+  const [currentPage, setCurrentPage] = useState(1);
+  const pageSize = 10;
   const [students, setStudents] = useState<Student[]>([]);
   const [activeCenterId, setActiveCenterId] = useState<number>(1);
   const [showAddModal, setShowAddModal] = useState(false);
@@ -79,7 +25,6 @@ export default function InvigilatorDashboard() {
   const [cheatingAlerts, setCheatingAlerts] = useState<CheatingAlert[]>([]);
   const [capturingForStudent, setCapturingForStudent] = useState<Student | null>(null);
   const [isAdding, setIsAdding] = useState(false);
-  const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || (window.location.hostname === 'localhost' ? 'http://127.0.0.1:5000' : `${window.location.protocol}//${window.location.hostname}:5000`);
 
   useEffect(() => {
     // Fetch active center first
@@ -169,9 +114,9 @@ export default function InvigilatorDashboard() {
       });
       setShowAddModal(false);
       setNewStudent({ name: '', roll: '', seat: '' });
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      alert(err.message || "Failed to add entry. Please make sure the backend server is running.");
+      alert(err instanceof Error ? err.message : "Failed to add entry. Please make sure the backend server is running.");
     } finally {
       setIsAdding(false);
     }
@@ -246,10 +191,16 @@ export default function InvigilatorDashboard() {
     return [...mockBase, ...backendStudentsForCenter];
   }, [activeCenterId, students]);
 
-  const filteredStudents = activeStudents.filter(s =>
-    s.roll.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    s.name.toLowerCase().includes(searchTerm.toLowerCase())
-  );
+  const filteredStudents = activeStudents.filter(s => {
+    const matchesSearch = s.roll.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      s.name.toLowerCase().includes(searchTerm.toLowerCase());
+    const matchesStatus = statusFilter === 'all' || s.status === statusFilter;
+    return matchesSearch && matchesStatus;
+  });
+
+  const totalPages = Math.max(1, Math.ceil(filteredStudents.length / pageSize));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedStudents = filteredStudents.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   const getActiveCenterStats = () => {
     if (activeCenterId === 1) {
@@ -392,15 +343,27 @@ export default function InvigilatorDashboard() {
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 mr-2.5 shadow-[0_0_8px_rgba(16,185,129,0.5)]"></span>
             Live Verification Feed
           </h2>
-          <div className="flex items-center space-x-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <select
+              aria-label="Filter students by status"
+              value={statusFilter}
+              onChange={(e) => { setStatusFilter(e.target.value as 'all' | 'pending' | 'verified' | 'flagged'); setCurrentPage(1); }}
+              className="py-2 px-3 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-primary-500"
+            >
+              <option value="all">All Statuses</option>
+              <option value="verified">Verified</option>
+              <option value="pending">Pending</option>
+              <option value="flagged">Flagged</option>
+            </select>
             <div className="relative">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
               <input
                 type="text"
                 placeholder="Search roll no..."
+                aria-label="Search students by roll number or name"
                 className="pl-9 pr-4 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 w-64 shadow-sm"
                 value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
+                onChange={(e) => { setSearchTerm(e.target.value); setCurrentPage(1); }}
               />
             </div>
             <button onClick={() => setShowAddModal(true)} className="btn-primary py-2 px-4 text-sm whitespace-nowrap">
@@ -421,7 +384,7 @@ export default function InvigilatorDashboard() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {filteredStudents.map((student) => (
+              {paginatedStudents.map((student) => (
                 <motion.tr
                   key={student.id}
                   initial={{ opacity: 0 }}
@@ -467,18 +430,23 @@ export default function InvigilatorDashboard() {
               ))}
               {filteredStudents.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="p-12 text-center text-slate-500 bg-slate-50/50 dark:bg-slate-900/20">
-                    <div className="flex flex-col items-center justify-center">
-                      <Search size={32} className="text-slate-300 dark:text-slate-600 mb-3" />
-                      <p className="font-medium text-slate-600 dark:text-slate-400">No records found</p>
-                      <p className="text-sm mt-1 text-slate-500">Add a new entry to see it here live.</p>
-                    </div>
+                  <td colSpan={6}>
+                    <EmptyState title="No records found" description="Try adjusting your search or filter, or add a new entry." />
                   </td>
                 </tr>
               )}
             </tbody>
           </table>
         </div>
+        {totalPages > 1 && (
+          <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
+            <span>Page {safePage} of {totalPages} ({filteredStudents.length} records)</span>
+            <div className="flex gap-2">
+              <button disabled={safePage <= 1} onClick={() => setCurrentPage(p => Math.max(1, p - 1))} className="px-3 py-1 rounded border border-slate-300 dark:border-slate-700 disabled:opacity-40">Previous</button>
+              <button disabled={safePage >= totalPages} onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))} className="px-3 py-1 rounded border border-slate-300 dark:border-slate-700 disabled:opacity-40">Next</button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Add Modal */}
