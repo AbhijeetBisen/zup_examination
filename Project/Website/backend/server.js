@@ -5,6 +5,10 @@ const { Server } = require('socket.io');
 const cors = require('cors');
 const nodemailer = require('nodemailer');
 
+const { validateEnv } = require('./src/config/env');
+const { logger } = require('./src/utils/logger');
+validateEnv();
+
 const { checkConnection } = require('./src/db/pool');
 const studentRepository = require('./src/repositories/studentRepository');
 const examRepository = require('./src/repositories/examRepository');
@@ -927,6 +931,7 @@ app.post('/api/cheat', rateLimit({ windowMs: 60000, max: 30 }), async (req, res,
 // Centralized error handler to prevent stack trace leaks
 app.use((err, req, res, next) => {
   const status = err.status || 500;
+  logger.error('Request error', { method: req.method, path: req.path, status, error: err.message });
   const message = process.env.NODE_ENV === 'production' && status === 500
     ? 'Internal Server Error'
     : err.message;

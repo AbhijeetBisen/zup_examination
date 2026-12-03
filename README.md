@@ -207,11 +207,8 @@ This produces an NSIS installer and a portable `.exe` in the `dist/` folder.
 | `VITE_BACKEND_URL` | URL of the Express backend |
 
 ---
-## Demo Ids
-Student Login : 
-Mail :- shubh@gmail.com & Password :- 12345678 
-Invigilator : 
-Mail :- harsh@gmail.com & Password :- 12345678 
+## Demo Accounts
+Configure demo users in Firebase Authentication and seed PostgreSQL via `npm run db:seed` in `Project/Website/backend` (do not commit real passwords to documentation).
 
 ## API Reference
 

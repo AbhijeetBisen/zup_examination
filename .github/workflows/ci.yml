@@ -1,0 +1,63 @@
+name: SAMADHAN X CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Project/Website/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: Project/Website/backend/package-lock.json
+      - run: npm ci
+      - run: npm test
+
+  electron-browser:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Project/browser
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: Project/browser/package-lock.json
+      - run: npm ci
+      - run: npm test
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Project/Website/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: Project/Website/frontend/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run lint
+      - run: npm run build
+        env:
+          VITE_API_KEY: ci-placeholder
+          VITE_AUTH_DOMAIN: ci-placeholder.firebaseapp.com
+          VITE_PROJECT_ID: ci-placeholder
+          VITE_STORAGE_BUCKET: ci-placeholder.appspot.com
+          VITE_MESSAGING_SENDER_ID: "000000000000"
+          VITE_APP_ID: 1:000000000000:web:placeholder
+          VITE_BACKEND_URL: http://localhost:5000
